@@ -1,0 +1,4 @@
+stomp3d
+src/*.o
+*.o
+*.tar.gz
