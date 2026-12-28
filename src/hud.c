@@ -282,8 +282,205 @@ static void draw_cockpit_struts(void) {
 
 /* ---------- 1995 DOS MechWarrior 2 Minimalist Vector Cockpit HUD ---------- */
 
+
+
+/* ---------- v1.1 Mission Mode screens ---------- */
+
+static void draw_center(float y, float scale, float r, float g, float b, const char *s) {
+    draw_text(640.0f - text_width(s, scale) * 0.5f, y, scale, r, g, b, 0.98f, s);
+}
+
+static void hud_mission_screens(const GameState *gs) {
+    const float GRN[3] = { 0.16f, 0.96f, 0.30f };
+    const float AMB[3] = { 0.98f, 0.80f, 0.16f };
+    char buf[200];
+
+    if (gs->mode == MODE_MISSION_SELECT) {
+        draw_center(40.0f, 4.2f, 0.92f, 0.95f, 1.00f, "MISSION MODE");
+        snprintf(buf, sizeof(buf), "PILOT CREDITS: %d CR%s", gs->credits, gs->dev_mode ? "  [DEV]" : "");
+        draw_center(96.0f, 2.2f, AMB[0], AMB[1], AMB[2], buf);
+        snprintf(buf, sizeof(buf), "CAMPAIGN: %.120s", g_campaign.from_file ? g_campaign.source : "BUILT-IN");
+        draw_center(124.0f, 1.4f, 0.6f, 0.64f, 0.7f, buf);
+
+        fill_rect(60.0f, 156.0f, 760.0f, 470.0f, 0.02f, 0.03f, 0.05f, 0.84f);
+        stroke_rect(60.0f, 156.0f, 760.0f, 470.0f, 2.0f, 0.78f, 0.16f, 0.18f, 0.9f);
+        draw_text(84.0f, 170.0f, 1.8f, GRN[0], GRN[1], GRN[2], 0.95f, "  #   MISSION                 SECTOR              OBJECTIVE    CR");
+        for (int i = 0; i < g_campaign.count && i < 12; i++) {
+            const Mission *m = &g_campaign.missions[i];
+            float y = 204.0f + (float)i * 34.0f;
+            bool sel = (i == gs->mission_cursor);
+            bool done = (m->id >= 1 && m->id < 64) && ((gs->completed_mask >> (m->id - 1)) & 1u);
+            if (sel) fill_rect(74.0f, y - 6.0f, 732.0f, 30.0f, 0.78f, 0.12f, 0.16f, 0.92f);
+            snprintf(buf, sizeof(buf), "%s %2d  %-22.22s %-18.18s %-10s %5d",
+                     done ? "*" : " ", m->id, m->title, m->sector,
+                     mission_objective_name(m->objective), m->credits);
+            draw_text(84.0f, y, 1.7f, sel ? 1.0f : 0.82f, sel ? 1.0f : 0.85f, sel ? 1.0f : 0.90f, 0.96f, buf);
+        }
+        if (g_campaign.count == 0) draw_text(84.0f, 204.0f, 1.8f, AMB[0], AMB[1], AMB[2], 0.95f, "NO MISSIONS LOADED");
+
+        /* Hangar shop */
+        fill_rect(846.0f, 156.0f, 374.0f, 470.0f, 0.02f, 0.03f, 0.05f, 0.84f);
+        stroke_rect(846.0f, 156.0f, 374.0f, 470.0f, 2.0f, 0.22f, 0.66f, 1.0f, 0.9f);
+        draw_text(870.0f, 172.0f, 2.0f, 0.22f, 0.66f, 1.0f, 0.95f, "HANGAR SHOP");
+        for (int i = 0; i < SHOP_ITEMS; i++) {
+            float y = 220.0f + (float)i * 62.0f;
+            bool sel = (i == gs->shop_cursor);
+            bool got = (gs->unlock_flags & sim_shop_flag(i)) != 0 || gs->dev_mode;
+            if (sel) stroke_rect(862.0f, y - 8.0f, 342.0f, 52.0f, 1.6f, AMB[0], AMB[1], AMB[2], 0.95f);
+            draw_text(876.0f, y, 1.8f, 0.9f, 0.92f, 0.96f, 0.96f, sim_shop_name(i));
+            if (got) snprintf(buf, sizeof(buf), "OWNED");
+            else snprintf(buf, sizeof(buf), "%d CR", sim_shop_cost(i));
+            draw_text(876.0f, y + 22.0f, 1.5f, got ? GRN[0] : AMB[0], got ? GRN[1] : AMB[1], got ? GRN[2] : AMB[2], 0.95f, buf);
+        }
+        draw_text(870.0f, 486.0f, 1.4f, 0.7f, 0.74f, 0.8f, 0.9f, "<LEFT/RIGHT> SELECT ITEM");
+        draw_text(870.0f, 508.0f, 1.4f, 0.7f, 0.74f, 0.8f, 0.9f, "[U] BUY WITH CREDITS");
+        draw_text(870.0f, 540.0f, 1.35f, 0.55f, 0.58f, 0.64f, 0.9f, "* = MISSION COMPLETED");
+        snprintf(buf, sizeof(buf), "CHASSIS: %s", CHASSIS_SPECS[gs->player_chassis].name);
+        draw_text(870.0f, 566.0f, 1.45f, AMB[0], AMB[1], AMB[2], 0.95f, buf);
+
+        if (gs->hud_msg_timer > 0.0f && gs->hud_msg[0]) draw_center(636.0f, 1.9f, AMB[0], AMB[1], AMB[2], gs->hud_msg);
+        draw_center(688.0f, 1.55f, 0.75f, 0.78f, 0.84f, "UP/DOWN: MISSION   ENTER: BRIEFING   LEFT/RIGHT + U: SHOP   ESC: TITLE");
+        return;
+    }
+
+    const Mission *m = &g_campaign.missions[gs->mission_index < g_campaign.count ? gs->mission_index : 0];
+    fill_rect(140.0f, 90.0f, 1000.0f, 540.0f, 0.02f, 0.03f, 0.05f, 0.88f);
+    stroke_rect(140.0f, 90.0f, 1000.0f, 540.0f, 2.0f, 0.78f, 0.16f, 0.18f, 0.9f);
+
+    if (gs->mode == MODE_BRIEFING) {
+        draw_center(112.0f, 3.2f, 0.92f, 0.95f, 1.00f, "MISSION BRIEFING");
+        snprintf(buf, sizeof(buf), "MISSION %d: %s", m->id, m->title);
+        draw_text(180.0f, 176.0f, 2.6f, AMB[0], AMB[1], AMB[2], 0.98f, buf);
+        snprintf(buf, sizeof(buf), "SECTOR: %s    SKY: %s", m->sector, mission_sky_name(m->sky));
+        draw_text(180.0f, 222.0f, 1.8f, GRN[0], GRN[1], GRN[2], 0.95f, buf);
+        if (m->objective == OBJ_SURVIVE) snprintf(buf, sizeof(buf), "OBJECTIVE: SURVIVE %d SECONDS", (int)m->time_limit);
+        else if (m->objective == OBJ_BOSS) snprintf(buf, sizeof(buf), "OBJECTIVE: DESTROY BOSS %s", CHASSIS_SPECS[m->boss].name);
+        else snprintf(buf, sizeof(buf), "OBJECTIVE: ELIMINATE ALL HOSTILES");
+        draw_text(180.0f, 250.0f, 1.8f, GRN[0], GRN[1], GRN[2], 0.95f, buf);
+        snprintf(buf, sizeof(buf), "PAYMENT: %d CR     PILOT CREDITS: %d CR", m->credits, gs->credits);
+        draw_text(180.0f, 278.0f, 1.8f, AMB[0], AMB[1], AMB[2], 0.95f, buf);
+
+        for (int i = 0; i < m->briefing_lines; i++) {
+            draw_text(180.0f, 326.0f + (float)i * 30.0f, 1.7f, 0.86f, 0.89f, 0.94f, 0.96f, m->briefing[i]);
+        }
+        draw_text(180.0f, 430.0f, 1.7f, 0.22f, 0.66f, 1.0f, 0.95f, "OPPOSITION:");
+        float y = 458.0f;
+        for (int i = 0; i < m->enemy_lines && i < 6; i++) {
+            snprintf(buf, sizeof(buf), "WAVE %d   %s  x%d", m->enemies[i].wave,
+                     CHASSIS_SPECS[m->enemies[i].chassis].name, m->enemies[i].count);
+            draw_text(200.0f, y, 1.6f, 0.86f, 0.89f, 0.94f, 0.96f, buf);
+            y += 24.0f;
+        }
+        if (m->objective == OBJ_BOSS) {
+            snprintf(buf, sizeof(buf), "BOSS     %s", CHASSIS_SPECS[m->boss].name);
+            draw_text(200.0f, y, 1.6f, 1.0f, 0.3f, 0.24f, 0.96f, buf);
+        }
+        draw_center(590.0f, 1.7f, 0.75f, 0.78f, 0.84f, "[ENTER] DROP    [ESC] MISSION SELECT");
+        return;
+    }
+
+    /* Debrief */
+    bool vic = gs->victory;
+    draw_center(112.0f, 3.2f, vic ? GRN[0] : 1.0f, vic ? GRN[1] : 0.24f, vic ? GRN[2] : 0.2f,
+                vic ? "MISSION DEBRIEF - VICTORY" : "MISSION DEBRIEF - FAILED");
+    snprintf(buf, sizeof(buf), "MISSION %d: %s", m->id, m->title);
+    draw_text(180.0f, 184.0f, 2.4f, AMB[0], AMB[1], AMB[2], 0.98f, buf);
+    if (vic) {
+        for (int i = 0; i < m->debrief_lines; i++) {
+            draw_text(180.0f, 246.0f + (float)i * 30.0f, 1.8f, 0.86f, 0.89f, 0.94f, 0.96f, m->debrief[i]);
+        }
+        if (m->debrief_lines == 0) draw_text(180.0f, 246.0f, 1.8f, 0.86f, 0.89f, 0.94f, 0.96f, "Objective complete.");
+    } else {
+        draw_text(180.0f, 246.0f, 1.8f, 0.86f, 0.89f, 0.94f, 0.96f, "Your mech was destroyed. Repair and redeploy.");
+    }
+    snprintf(buf, sizeof(buf), "CREDITS EARNED: %d CR", vic ? gs->credits_earned : 0);
+    draw_text(180.0f, 340.0f, 2.4f, AMB[0], AMB[1], AMB[2], 0.98f, buf);
+    snprintf(buf, sizeof(buf), "TOTAL PILOT CREDITS: %d CR", gs->credits);
+    draw_text(180.0f, 382.0f, 2.0f, GRN[0], GRN[1], GRN[2], 0.98f, buf);
+    snprintf(buf, sizeof(buf), "KILLS: %d    SCORE: %d", gs->kills, gs->score);
+    draw_text(180.0f, 424.0f, 1.7f, 0.8f, 0.84f, 0.9f, 0.95f, buf);
+    if (vic && gs->mission_index + 1 < g_campaign.count) {
+        draw_center(590.0f, 1.7f, 0.75f, 0.78f, 0.84f, "[ENTER] NEXT MISSION    [ESC] MISSION SELECT");
+    } else if (!vic) {
+        draw_center(590.0f, 1.7f, 0.75f, 0.78f, 0.84f, "[ENTER] RETRY MISSION    [ESC] MISSION SELECT");
+    } else {
+        draw_center(590.0f, 1.7f, 0.75f, 0.78f, 0.84f, "CAMPAIGN COMPLETE    [ENTER/ESC] MISSION SELECT");
+    }
+}
+
+/* ---------- v1.1 CTF HUD ---------- */
+
+static void hud_ctf_overlay(const GameState *gs) {
+    if (gs->mode != MODE_CTF) return;
+    char buf[128];
+    const float BLU[3] = { 0.30f, 0.62f, 1.00f };
+    const float RED[3] = { 1.00f, 0.26f, 0.22f };
+
+    /* One measured row under the compass, centered as a group so the team
+     * scores, flag states and "CTF FIRST TO n" never overlap at any size:
+     *   BLUE n [STATE]      CTF FIRST TO n      [STATE] n RED
+     * Scores use scale 2.0; states and the middle label use 1.5 and share
+     * the score baseline. Gaps are fixed, so widths follow the text. */
+    char blue_score[32], blue_state[16], mid[48], red_state[16], red_score[32];
+    const float score_scale = 2.0f;
+    const float small_scale = 1.5f;
+    const float y_score = 66.0f;
+    const float baseline = y_score + 7.0f * score_scale;
+    const float y_small = baseline - 7.0f * small_scale;
+    const float gap_inner = 12.0f;   /* score <-> its flag state */
+    const float gap_mid = 40.0f;     /* flag state <-> middle label */
+
+    snprintf(blue_score, sizeof(blue_score), "BLUE %d", gs->ctf_score[0]);
+    snprintf(blue_state, sizeof(blue_state), "[%s]", ctf_flag_state_name(gs->ctf_flag_state[0]));
+    snprintf(mid, sizeof(mid), "CTF FIRST TO %d", gs->ctf_caps_to_win);
+    snprintf(red_state, sizeof(red_state), "[%s]", ctf_flag_state_name(gs->ctf_flag_state[1]));
+    snprintf(red_score, sizeof(red_score), "%d RED", gs->ctf_score[1]);
+
+    float w_bs = text_width(blue_score, score_scale);
+    float w_bt = text_width(blue_state, small_scale);
+    float w_mid = text_width(mid, small_scale);
+    float w_rt = text_width(red_state, small_scale);
+    float w_rs = text_width(red_score, score_scale);
+    float total = w_bs + gap_inner + w_bt + gap_mid + w_mid + gap_mid + w_rt + gap_inner + w_rs;
+    float x = 640.0f - total * 0.5f;
+
+    draw_text(x, y_score, score_scale, BLU[0], BLU[1], BLU[2], 0.96f, blue_score);
+    x += w_bs + gap_inner;
+    draw_text(x, y_small, small_scale, BLU[0], BLU[1], BLU[2], 0.90f, blue_state);
+    x += w_bt + gap_mid;
+    draw_text(x, y_small, small_scale, 0.8f, 0.84f, 0.9f, 0.96f, mid);
+    x += w_mid + gap_mid;
+    draw_text(x, y_small, small_scale, RED[0], RED[1], RED[2], 0.90f, red_state);
+    x += w_rt + gap_inner;
+    draw_text(x, y_score, score_scale, RED[0], RED[1], RED[2], 0.96f, red_score);
+
+    int foe = 1 - gs->mechs[0].team;
+    if (gs->ctf_flag_state[foe] == FLAG_TAKEN && gs->ctf_carrier[foe] == 0) {
+        float pulse = 0.65f + 0.35f * sinf(gs->sim_time * 6.0f);
+        draw_center(150.0f, 2.0f, 1.0f, 0.85f * pulse + 0.1f, 0.2f, "CARRYING ENEMY FLAG");
+    }
+    if (!gs->mechs[0].alive && gs->ctf_winner < 0) {
+        snprintf(buf, sizeof(buf), "RESPAWN IN %.1f", gs->ctf_respawn[0] > 0.0f ? gs->ctf_respawn[0] : 0.0f);
+        draw_center(250.0f, 2.4f, 1.0f, 0.3f, 0.24f, buf);
+    }
+    if (gs->game_over && gs->ctf_winner >= 0) {
+        const char *hdr = gs->victory ? "CTF VICTORY" : "CTF DEFEAT";
+        fill_rect(400.0f, 285.0f, 480.0f, 110.0f, 0.02f, 0.02f, 0.04f, 0.9f);
+        stroke_rect(400.0f, 285.0f, 480.0f, 110.0f, 2.0f, 0.9f, 0.9f, 0.9f, 1.0f);
+        draw_center(305.0f, 3.0f, gs->victory ? 0.2f : 1.0f, gs->victory ? 0.96f : 0.26f, 0.24f, hdr);
+        snprintf(buf, sizeof(buf), "BLUE %d - %d RED    [ENTER/ESC]", gs->ctf_score[0], gs->ctf_score[1]);
+        draw_center(356.0f, 1.8f, 0.98f, 0.80f, 0.16f, buf);
+    }
+}
+
 void hud_draw_cockpit(const GameState *gs, const InputState *in, int win_w, int win_h) {
     begin_hud_2d(win_w, win_h);
+
+    if (gs->mode == MODE_MISSION_SELECT || gs->mode == MODE_BRIEFING || gs->mode == MODE_DEBRIEF) {
+        hud_mission_screens(gs);
+        end_hud_2d();
+        return;
+    }
 
     if (gs->cam_mode == CAM_COCKPIT) {
         draw_cockpit_struts();
@@ -631,6 +828,19 @@ void hud_draw_cockpit(const GameState *gs, const InputState *in, int win_w, int 
         draw_text(640.0f - text_width(scb, 1.8f) * 0.5f, 358.0f, 1.8f, AMB[0], AMB[1], AMB[2], 0.95f, scb);
     }
 
+    hud_ctf_overlay(gs);
+
+    if (gs->mode == MODE_MISSION && gs->mission_index < g_campaign.count) {
+        const Mission *mm = &g_campaign.missions[gs->mission_index];
+        char mb[128];
+        if (mm->objective == OBJ_SURVIVE) {
+            snprintf(mb, sizeof(mb), "M%d %s  SURVIVE %ds", mm->id, mm->title, (int)ceilf(gs->mission_timer));
+        } else {
+            snprintf(mb, sizeof(mb), "M%d %s  %s  WAVE %d", mm->id, mm->title, mission_objective_name(mm->objective), gs->mission_wave);
+        }
+        draw_text(640.0f - text_width(mb, 1.6f) * 0.5f, 72.0f, 1.6f, 0.98f, 0.80f, 0.16f, 0.95f, mb);
+    }
+
     end_hud_2d();
 }
 
@@ -674,15 +884,17 @@ void hud_draw_title(const GameState *gs, const InputState *in, int win_w, int wi
     fill_rect(mx, my, mw, mh, 0.03f, 0.03f, 0.05f, 0.80f);
     stroke_rect(mx, my, mw, mh, 2.0f, 0.78f, 0.16f, 0.18f, 0.90f);
 
-    const char *items[5] = {
+    const char *items[7] = {
         "1. DUEL",
         "2. WAVE SURVIVAL",
         "3. LANCE SKIRMISH",
         "4. LAN DUEL",
-        "5. DEMO"
+        "5. MISSION MODE",
+        "6. CTF MODE",
+        "7. DEMO"
     };
-    for (int i = 0; i < 5; i++) {
-        float iy = my + 24.0f + (float)i * 42.0f;
+    for (int i = 0; i < 7; i++) {
+        float iy = my + 16.0f + (float)i * 31.0f;
         bool sel = (i == gs->title_cursor);
         if (sel) {
             fill_rect(mx + 14.0f, iy - 6.0f, mw - 28.0f, 32.0f, 0.78f, 0.12f, 0.16f, 0.92f);
@@ -696,7 +908,7 @@ void hud_draw_title(const GameState *gs, const InputState *in, int win_w, int wi
     char cbuf[64], bbuf[64], pbuf[64];
     snprintf(cbuf, sizeof(cbuf), "<A/D> CHASSIS: %s", CHASSIS_SPECS[gs->player_chassis].name);
     snprintf(bbuf, sizeof(bbuf), "<B>   BIOME:   %s", BIOME_PALETTES[gs->biome].name);
-    draw_text(mx + 22.0f, my + 240.0f, 1.85f, 0.98f, 0.78f, 0.20f, 0.95f, cbuf);
+    draw_text(mx + 22.0f, my + 236.0f, 1.85f, 0.98f, 0.78f, 0.20f, 0.95f, cbuf);
     draw_text(mx + 22.0f, my + 266.0f, 1.85f, 0.30f, 0.88f, 0.98f, 0.95f, bbuf);
     if ((gs->unlock_flags & UNLOCK_STEALTH) || gs->dev_mode) {
         snprintf(pbuf, sizeof(pbuf), "<P>   PAINT:   %s", gs->stealth_paint ? "STEALTH BLACK" : "STANDARD");

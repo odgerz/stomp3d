@@ -118,7 +118,8 @@ void input_poll(InputState *in, bool in_combat, bool *quit_requested) {
                 if (k == SDLK_s) in->menu_down    = true;
                 if (k == SDLK_a) in->menu_left    = true;
                 if (k == SDLK_d) in->menu_right   = true;
-                if (k >= SDLK_1 && k <= SDLK_5) in->menu_digit = (int)(k - SDLK_0);
+                if (k >= SDLK_1 && k <= SDLK_7) in->menu_digit = (int)(k - SDLK_0);
+                if (k == SDLK_u) in->buy_request = true;
                 if (k == SDLK_b) in->biome_cycle  = true;
                 if (k == SDLK_p) in->paint_toggle = true;
             } else {

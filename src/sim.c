@@ -1,9 +1,15 @@
 #include "stomp3d.h"
+
+static void mission_tick(GameState *gs, float dt);
+static void menu_screens_input(GameState *gs, const InputState *in);
+#define TITLE_ITEMS 7
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 const char *ZONE_NAMES[ZONE_COUNT] = {
     "HD", "CT", "LT", "RT", "LA", "RA", "LL", "RL"
@@ -133,6 +139,30 @@ const BiomePalette BIOME_PALETTES[BIOME_COUNT] = {
         {0.60f, 0.55f, -0.58f}, {1.00f, 0.90f, 0.70f}, {0.26f, 0.22f, 0.18f},
         false
     },
+    [BIOME_DESERT] = {
+        "DESERT",
+        {0.16f, 0.30f, 0.52f}, {0.52f, 0.56f, 0.58f}, {0.92f, 0.80f, 0.56f},
+        {0.76f, 0.62f, 0.38f}, {0.70f, 0.56f, 0.34f}, {0.52f, 0.40f, 0.24f},
+        {0.84f, 0.70f, 0.44f}, {0.80f, 0.68f, 0.48f},
+        {0.35f, 0.80f, -0.48f}, {1.00f, 0.94f, 0.80f}, {0.30f, 0.26f, 0.20f},
+        false
+    },
+    [BIOME_ASH] = {
+        "ASH",
+        {0.16f, 0.15f, 0.16f}, {0.30f, 0.27f, 0.26f}, {0.52f, 0.42f, 0.36f},
+        {0.26f, 0.24f, 0.23f}, {0.22f, 0.20f, 0.19f}, {0.18f, 0.16f, 0.16f},
+        {0.40f, 0.34f, 0.30f}, {0.34f, 0.30f, 0.28f},
+        {0.30f, 0.50f, -0.80f}, {0.80f, 0.72f, 0.66f}, {0.20f, 0.19f, 0.19f},
+        false
+    },
+    [BIOME_CITY] = {
+        "MIRRORED CITY",
+        {0.04f, 0.05f, 0.12f}, {0.12f, 0.12f, 0.22f}, {0.36f, 0.26f, 0.30f},
+        {0.24f, 0.25f, 0.28f}, {0.20f, 0.21f, 0.24f}, {0.16f, 0.16f, 0.20f},
+        {0.30f, 0.46f, 0.56f}, {0.16f, 0.16f, 0.22f},
+        {0.40f, 0.62f, -0.66f}, {0.92f, 0.86f, 0.80f}, {0.22f, 0.22f, 0.26f},
+        true
+    },
     [BIOME_NIGHT] = {
         "NIGHT OPS",
         {0.02f, 0.03f, 0.08f}, {0.05f, 0.08f, 0.16f}, {0.10f, 0.18f, 0.28f},
@@ -250,6 +280,7 @@ bool mat4_project(Vec3 world, Mat4 view, Mat4 proj, int vp_w, int vp_h, float *s
 /* ---------- Terrain Heightfield ---------- */
 
 float sim_terrain_height(float x, float z, BiomeId biome) {
+    if (biome == BIOME_CITY) return 0.0f;
     float r = sqrtf(x * x + z * z);
     float bowl = clampf((r - 55.0f) / 140.0f, 0.0f, 1.0f);
     float h = 0.0f;
@@ -403,7 +434,17 @@ uint32_t sim_unlocks_for_wave(int wave_cleared) {
     return fl;
 }
 
+static char g_profile_override[512];
+
+void sim_set_profile_override(const char *path) {
+    snprintf(g_profile_override, sizeof(g_profile_override), "%s", path ? path : "");
+}
+
 static bool get_unlock_path(char *out, size_t sz, bool create_dirs) {
+    if (g_profile_override[0]) {
+        int n = snprintf(out, sz, "%s", g_profile_override);
+        return (n > 0 && (size_t)n < sz);
+    }
     const char *home = getenv("HOME");
     if (!home || !*home) return false;
     if (create_dirs) {
@@ -429,8 +470,11 @@ void sim_load_unlocks(GameState *gs) {
     while (fgets(line, sizeof(line), f)) {
         int v = 0;
         unsigned u = 0;
+        unsigned long long cm = 0;
         if (sscanf(line, "best_wave=%d", &v) == 1 && v > best) best = v;
         if (sscanf(line, "unlock_flags=%u", &u) == 1) fl |= (u & UNLOCK_ALL);
+        if (sscanf(line, "credits=%d", &v) == 1 && v >= 0 && v <= 100000000) gs->credits = v;
+        if (sscanf(line, "completed=%llx", &cm) == 1) gs->completed_mask |= (uint64_t)cm;
     }
     fclose(f);
     if (best > gs->best_wave_cleared) gs->best_wave_cleared = best;
@@ -438,14 +482,60 @@ void sim_load_unlocks(GameState *gs) {
 }
 
 void sim_save_unlocks(const GameState *gs) {
+    sim_save_profile(gs);
+}
+
+void sim_save_profile(const GameState *gs) {
     if (!gs || gs->dev_mode) return; /* Strictly never write when --dev is active */
     char path[512];
     if (!get_unlock_path(path, sizeof(path), true)) return;
-    FILE *f = fopen(path, "w");
-    if (!f) return;
+    /* O_NOFOLLOW: never write the profile through a symlink. */
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); return; }
     fprintf(f, "best_wave=%d\n", gs->best_wave_cleared);
     fprintf(f, "unlock_flags=%u\n", (unsigned)(gs->unlock_flags & UNLOCK_ALL));
+    fprintf(f, "credits=%d\n", gs->credits);
+    fprintf(f, "completed=%llx\n", (unsigned long long)gs->completed_mask);
     fclose(f);
+}
+
+int sim_shop_cost(int item) {
+    static const int costs[SHOP_ITEMS] = { 800, 1500, 3000, 4500 };
+    return (item >= 0 && item < SHOP_ITEMS) ? costs[item] : 0;
+}
+
+uint32_t sim_shop_flag(int item) {
+    static const uint32_t flags[SHOP_ITEMS] = { UNLOCK_STEALTH, UNLOCK_MANTIS, UNLOCK_SIEGE, UNLOCK_ONYX };
+    return (item >= 0 && item < SHOP_ITEMS) ? flags[item] : 0u;
+}
+
+const char *sim_shop_name(int item) {
+    static const char *names[SHOP_ITEMS] = { "STEALTH BLACK PAINT", "MANTIS-60", "SIEGE-110", "ONYX-35" };
+    return (item >= 0 && item < SHOP_ITEMS) ? names[item] : "";
+}
+
+bool sim_buy_unlock(GameState *gs, int item) {
+    if (!gs || item < 0 || item >= SHOP_ITEMS) return false;
+    uint32_t fl = sim_shop_flag(item);
+    if (gs->unlock_flags & fl) {
+        snprintf(gs->hud_msg, sizeof(gs->hud_msg), "%s ALREADY UNLOCKED", sim_shop_name(item));
+        gs->hud_msg_timer = 2.5f;
+        return false;
+    }
+    int cost = sim_shop_cost(item);
+    if (gs->credits < cost) {
+        snprintf(gs->hud_msg, sizeof(gs->hud_msg), "NEED %d CR FOR %s", cost, sim_shop_name(item));
+        gs->hud_msg_timer = 2.5f;
+        return false;
+    }
+    gs->credits -= cost;
+    gs->unlock_flags |= fl;
+    snprintf(gs->hud_msg, sizeof(gs->hud_msg), "[ PURCHASED: %s ]", sim_shop_name(item));
+    gs->hud_msg_timer = 3.0f;
+    sim_save_profile(gs);
+    return true;
 }
 
 void sim_apply_wave_clear_unlocks(GameState *gs, int wave_cleared, bool allow_save) {
@@ -533,8 +623,14 @@ void sim_start_mode(GameState *gs, GameMode mode) {
     gs->has_remote_in = false;
     populate_props(gs);
 
-    if (mode == MODE_TITLE) {
+    city_set_active(false);
+    if (mode == MODE_TITLE || mode == MODE_MISSION_SELECT || mode == MODE_BRIEFING || mode == MODE_DEBRIEF) {
         gs->mech_count = 0;
+        return;
+    }
+    if (mode == MODE_CTF) {
+        gs->prop_count = 0;
+        ctf_start(gs, gs->net_role != NET_NONE, gs->net_role == NET_JOIN);
         return;
     }
 
@@ -697,6 +793,7 @@ void sim_apply_damage(GameState *gs, Mech *target, Mech *attacker, HitZone zone,
 
     if (target->internal[ZONE_CT] <= 0.0f || target->internal[ZONE_HD] <= 0.0f) {
         target->alive = false;
+        if (gs->mode == MODE_CTF) ctf_on_mech_destroyed(gs, target->id);
         gs->sfx_mask |= SFX_BOOM;
         const ChassisSpec *cs = &CHASSIS_SPECS[target->chassis];
         spawn_debris_burst(gs, vec3_add(target->pos, (Vec3){0.0f, cs->height * 0.5f, 0.0f}), cs->primary_col, 28);
@@ -811,6 +908,14 @@ bool sim_fire_weapon(GameState *gs, Mech *m, int slot_idx) {
                 best_t = proj;
                 hit_id = i;
                 hit_y_norm = clampf((closest.y - t->pos.y) / tcs->height, 0.0f, 1.0f);
+            }
+        }
+        if (city_active()) {
+            Vec3 far_end = vec3_add(muzzle, vec3_scale(fwd, best_t));
+            float tb = 0.0f;
+            if (city_segment_hit(muzzle, far_end, &tb)) {
+                best_t *= tb;
+                hit_id = -1;
             }
         }
         Vec3 end = vec3_add(muzzle, vec3_scale(fwd, best_t));
@@ -1051,6 +1156,11 @@ static void step_mech(GameState *gs, Mech *m, const InputState *in, float dt) {
 
     m->pos = vec3_add(m->pos, vec3_scale(m->vel, dt));
 
+    /* Mirrored-city building collision with wall sliding */
+    if (city_active()) {
+        city_resolve_mech(&m->pos, 3.4f * cs->scale, m->pos.y);
+    }
+
     /* Arena clamp */
     float r = sqrtf(m->pos.x * m->pos.x + m->pos.z * m->pos.z);
     if (r > ARENA_RADIUS) {
@@ -1129,8 +1239,8 @@ void sim_step(GameState *gs, const InputState *in, float dt) {
     if (gs->mode == MODE_TITLE) {
         gs->sim_time += dt;
         if (gs->hud_msg_timer > 0.0f) gs->hud_msg_timer = clampf(gs->hud_msg_timer - dt, 0.0f, 5.0f);
-        if (in->menu_up)   gs->title_cursor = (gs->title_cursor + 4) % 5;
-        if (in->menu_down) gs->title_cursor = (gs->title_cursor + 1) % 5;
+        if (in->menu_up)   gs->title_cursor = (gs->title_cursor + TITLE_ITEMS - 1) % TITLE_ITEMS;
+        if (in->menu_down) gs->title_cursor = (gs->title_cursor + 1) % TITLE_ITEMS;
         if (in->menu_left) {
             for (int tries = 0; tries < CHASSIS_COUNT; tries++) {
                 gs->player_chassis = (ChassisId)((gs->player_chassis + CHASSIS_COUNT - 1) % CHASSIS_COUNT);
@@ -1150,15 +1260,17 @@ void sim_step(GameState *gs, const InputState *in, float dt) {
             gs->hud_msg_timer = 2.0f;
         }
         bool launch = false;
-        if (in->menu_digit >= 1 && in->menu_digit <= 5) {
+        if (in->menu_digit >= 1 && in->menu_digit <= TITLE_ITEMS) {
             gs->title_cursor = in->menu_digit - 1;
             launch = true;
         } else if (in->menu_confirm) {
             launch = true;
         }
         if (launch) {
-            const GameMode map[5] = { MODE_DUEL, MODE_WAVE, MODE_SKIRMISH, MODE_LAN_DUEL, MODE_DEMO };
-            GameMode chosen = map[gs->title_cursor];
+            const GameMode map[TITLE_ITEMS] = { MODE_DUEL, MODE_WAVE, MODE_SKIRMISH, MODE_LAN_DUEL,
+                                                MODE_MISSION_SELECT, MODE_CTF, MODE_DEMO };
+            GameMode chosen = map[gs->title_cursor % TITLE_ITEMS];
+            if (chosen == MODE_MISSION_SELECT && g_campaign.count <= 0) mission_load(&g_campaign, NULL);
             if (chosen == MODE_LAN_DUEL && gs->net_role == NET_NONE) {
                 snprintf(gs->hud_msg, sizeof(gs->hud_msg), "LAUNCH WITH --host PORT OR --join HOST:PORT");
                 gs->hud_msg_timer = 4.0f;
@@ -1166,6 +1278,13 @@ void sim_step(GameState *gs, const InputState *in, float dt) {
                 sim_start_mode(gs, chosen);
             }
         }
+        return;
+    }
+
+    if (gs->mode == MODE_MISSION_SELECT || gs->mode == MODE_BRIEFING || gs->mode == MODE_DEBRIEF) {
+        gs->sim_time += dt;
+        if (gs->hud_msg_timer > 0.0f) gs->hud_msg_timer = clampf(gs->hud_msg_timer - dt, 0.0f, 5.0f);
+        menu_screens_input(gs, in);
         return;
     }
 
@@ -1198,7 +1317,12 @@ void sim_step(GameState *gs, const InputState *in, float dt) {
     if (gs->game_over) {
         gs->win_banner_timer += dt;
         if (gs->win_banner_timer > 1.0f && (in->menu_confirm || in->menu_back)) {
-            sim_start_mode(gs, MODE_TITLE);
+            if (gs->mode == MODE_MISSION) {
+                gs->mode = MODE_DEBRIEF;
+                gs->paused = false;
+            } else {
+                sim_start_mode(gs, MODE_TITLE);
+            }
         }
     }
 
@@ -1226,7 +1350,7 @@ void sim_step(GameState *gs, const InputState *in, float dt) {
                 m->ai_strafe_dir = -m->ai_strafe_dir;
             }
             InputState ai;
-            compute_ai_input(gs, m, &ai, dt);
+            if (!ctf_ai_input(gs, m, &ai, dt)) compute_ai_input(gs, m, &ai, dt);
             step_mech(gs, m, &ai, dt);
         }
     }
@@ -1250,6 +1374,17 @@ void sim_step(GameState *gs, const InputState *in, float dt) {
         }
 
         p->pos = vec3_add(p->pos, vec3_scale(p->vel, dt));
+
+        /* Building occlusion: swept segment so fast shots cannot tunnel */
+        if (city_active()) {
+            float tb = 0.0f;
+            if (city_segment_hit(p->prev_pos, p->pos, &tb)) {
+                Vec3 hitp = vec3_add(p->prev_pos, vec3_scale(vec3_sub(p->pos, p->prev_pos), tb));
+                spawn_debris_burst(gs, hitp, p->color, 4);
+                p->active = false;
+                continue;
+            }
+        }
 
         /* Terrain impact */
         float gy = sim_terrain_height(p->pos.x, p->pos.z, gs->biome);
@@ -1354,8 +1489,18 @@ void sim_step(GameState *gs, const InputState *in, float dt) {
         }
     }
 
+    /* Mirrored-city CTF flag / respawn / capture rules */
+    if (gs->mode == MODE_CTF) {
+        ctf_tick(gs, dt);
+    }
+
+    /* Mission Mode objectives */
+    if (!gs->game_over && gs->mode == MODE_MISSION) {
+        mission_tick(gs, dt);
+    }
+
     /* Check Victory / Defeat / Next Wave */
-    if (!gs->game_over && gs->mode != MODE_DEMO) {
+    if (!gs->game_over && gs->mode != MODE_DEMO && gs->mode != MODE_CTF && gs->mode != MODE_MISSION) {
         if (!gs->mechs[0].alive) {
             gs->game_over = true;
             gs->victory   = false;
@@ -1457,4 +1602,232 @@ void sim_setup_screenshot_onyx(GameState *gs) {
     gs->best_wave_cleared = 7;
     gs->stealth_paint     = true;
     gs->sim_time          = 1.05f;
+}
+
+/* ---------- v1.1 Mission Mode runtime ---------- */
+
+
+
+static int mission_max_wave(const Mission *m) {
+    int w = 1;
+    for (int i = 0; i < m->enemy_lines; i++) if (m->enemies[i].wave > w) w = m->enemies[i].wave;
+    return w;
+}
+
+static void mission_spawn_wave(GameState *gs, const Mission *m, int wave) {
+    int spawned = 0;
+    int slot = 0;
+    for (int i = 0; i < m->enemy_lines; i++) {
+        if (m->enemies[i].wave != wave) continue;
+        for (int k = 0; k < m->enemies[i].count && gs->mech_count < MAX_MECHS; k++) {
+            float ang = -0.6f + (float)slot * 0.38f + (float)wave * 0.3f;
+            float dist = 100.0f + (float)(slot % 3) * 24.0f;
+            Vec3 pos = { sinf(ang) * dist, 0.0f, -cosf(ang) * dist };
+            char name[24];
+            int idx = gs->mech_count++;
+            snprintf(name, sizeof(name), "HOSTILE %d", idx);
+            init_mech(&gs->mechs[idx], idx, 1, false, false, name, m->enemies[i].chassis, pos, ang + PI_F, gs->biome);
+            slot++;
+            spawned++;
+        }
+    }
+    if (spawned == 0 && gs->mech_count < MAX_MECHS) {
+        int idx = gs->mech_count++;
+        init_mech(&gs->mechs[idx], idx, 1, false, false, "HOSTILE 1", CHASSIS_ORBITAL,
+                  (Vec3){ 10.0f, 0.0f, -100.0f }, PI_F, gs->biome);
+    }
+    gs->mechs[0].target_id = (gs->mech_count > 1) ? 1 : -1;
+}
+
+void mission_begin(GameState *gs, int index) {
+    if (g_campaign.count <= 0) mission_load(&g_campaign, NULL);
+    if (index < 0) index = 0;
+    if (index >= g_campaign.count) index = g_campaign.count - 1;
+    gs->mission_index = index;
+    gs->mission_cursor = index;
+    gs->mode = MODE_BRIEFING;
+    gs->paused = false;
+    gs->game_over = false;
+    gs->victory = false;
+    gs->credits_earned = 0;
+    gs->mission_rewarded = false;
+    gs->mech_count = 0;
+}
+
+void mission_drop(GameState *gs) {
+    const Mission *m = &g_campaign.missions[gs->mission_index];
+    int idx = gs->mission_index;
+    int cur = gs->mission_cursor;
+    int earned = gs->credits_earned;
+    bool rewarded = gs->mission_rewarded;
+    gs->biome = m->sky;
+    sim_start_mode(gs, MODE_MISSION);
+    gs->mission_index = idx;
+    gs->mission_cursor = cur;
+    gs->credits_earned = earned;
+    gs->mission_rewarded = rewarded;
+    gs->mission_wave = 1;
+    gs->wave_num = 1;
+    gs->mission_timer = m->time_limit;
+    /* Boss first: escorts may fill every remaining slot, but the boss always
+     * gets one, so a crowded custom BOSS mission cannot auto-win on tick 1. */
+    if (m->objective == OBJ_BOSS && gs->mech_count < MAX_MECHS) {
+        int bi = gs->mech_count++;
+        init_mech(&gs->mechs[bi], bi, 1, false, false, "BOSS", m->boss,
+                  (Vec3){ 0.0f, 0.0f, -150.0f }, PI_F, gs->biome);
+        /* Boss is hardened */
+        for (int z = 0; z < ZONE_COUNT; z++) {
+            gs->mechs[bi].armor[z] *= 1.35f;
+            gs->mechs[bi].armor_max[z] *= 1.35f;
+        }
+    }
+    mission_spawn_wave(gs, m, 1);
+}
+
+static int mission_enemies_alive(const GameState *gs) {
+    int n = 0;
+    for (int i = 1; i < gs->mech_count; i++) {
+        if (gs->mechs[i].active && gs->mechs[i].alive && gs->mechs[i].team != 0) n++;
+    }
+    return n;
+}
+
+static void mission_finish(GameState *gs, bool victory) {
+    const Mission *m = &g_campaign.missions[gs->mission_index];
+    gs->game_over = true;
+    gs->victory = victory;
+    gs->win_banner_timer = 0.0f;
+    if (victory && !gs->mission_rewarded) {
+        gs->mission_rewarded = true;
+        gs->credits_earned = m->credits;
+        gs->credits += m->credits;
+        if (m->id >= 1 && m->id < 64) gs->completed_mask |= (uint64_t)1 << (m->id - 1);
+        sim_save_profile(gs);
+    }
+    snprintf(gs->hud_msg, sizeof(gs->hud_msg), victory ? "MISSION ACCOMPLISHED - ENTER FOR DEBRIEF" : "MISSION FAILED - ENTER FOR DEBRIEF");
+    gs->hud_msg_timer = 6.0f;
+}
+
+static void mission_tick(GameState *gs, float dt) {
+    const Mission *m = &g_campaign.missions[gs->mission_index];
+    if (!gs->mechs[0].alive) {
+        mission_finish(gs, false);
+        return;
+    }
+    int alive = mission_enemies_alive(gs);
+    if (m->objective == OBJ_SURVIVE) {
+        gs->mission_timer -= dt;
+        if (gs->mission_timer <= 0.0f) {
+            gs->mission_timer = 0.0f;
+            mission_finish(gs, true);
+            return;
+        }
+        if (alive == 0) {
+            /* Reinforcements keep coming until the clock runs out */
+            int keep = gs->mech_count;
+            (void)keep;
+            gs->mech_count = 1;
+            gs->mission_wave++;
+            mission_spawn_wave(gs, m, 1 + ((gs->mission_wave - 1) % mission_max_wave(m)));
+        }
+        return;
+    }
+    if (m->objective == OBJ_BOSS) {
+        bool boss_alive = false;
+        for (int i = 1; i < gs->mech_count; i++) {
+            if (gs->mechs[i].active && gs->mechs[i].alive && strcmp(gs->mechs[i].callsign, "BOSS") == 0) boss_alive = true;
+        }
+        if (!boss_alive) mission_finish(gs, true);
+        return;
+    }
+    if (alive == 0) {
+        if (gs->mission_wave < mission_max_wave(m)) {
+            gs->mission_wave++;
+            gs->wave_num = gs->mission_wave;
+            gs->mech_count = 1;
+            mission_spawn_wave(gs, m, gs->mission_wave);
+            snprintf(gs->hud_msg, sizeof(gs->hud_msg), "WAVE %d INBOUND!", gs->mission_wave);
+            gs->hud_msg_timer = 3.0f;
+        } else {
+            mission_finish(gs, true);
+        }
+    }
+}
+
+static void menu_screens_input(GameState *gs, const InputState *in) {
+    if (gs->mode == MODE_MISSION_SELECT) {
+        int n = g_campaign.count;
+        if (n > 0) {
+            if (in->menu_up)   gs->mission_cursor = (gs->mission_cursor + n - 1) % n;
+            if (in->menu_down) gs->mission_cursor = (gs->mission_cursor + 1) % n;
+        }
+        if (in->menu_left)  gs->shop_cursor = (gs->shop_cursor + SHOP_ITEMS - 1) % SHOP_ITEMS;
+        if (in->menu_right) gs->shop_cursor = (gs->shop_cursor + 1) % SHOP_ITEMS;
+        if (in->buy_request) sim_buy_unlock(gs, gs->shop_cursor);
+        if (in->menu_confirm && n > 0) mission_begin(gs, gs->mission_cursor);
+        if (in->menu_back) sim_start_mode(gs, MODE_TITLE);
+        return;
+    }
+    if (gs->mode == MODE_BRIEFING) {
+        if (in->menu_confirm) mission_drop(gs);
+        if (in->menu_back) gs->mode = MODE_MISSION_SELECT;
+        return;
+    }
+    if (gs->mode == MODE_DEBRIEF) {
+        if (in->menu_confirm) {
+            if (gs->victory && gs->mission_index + 1 < g_campaign.count) {
+                mission_begin(gs, gs->mission_index + 1);
+            } else if (!gs->victory) {
+                mission_begin(gs, gs->mission_index);
+            } else {
+                gs->mode = MODE_MISSION_SELECT;
+            }
+        }
+        if (in->menu_back) gs->mode = MODE_MISSION_SELECT;
+        return;
+    }
+}
+
+/* ---------- CTF spawn helpers (used by city.c) ---------- */
+
+void sim_ctf_spawn_mech(GameState *gs, int idx, int team, bool is_player, bool is_remote,
+                        const char *callsign, ChassisId cid, Vec3 pos, float yaw) {
+    init_mech(&gs->mechs[idx], idx, team, is_player, is_remote, callsign, cid, pos, yaw, BIOME_CITY);
+    if (gs->dev_mode && is_player) {
+        for (int z = 0; z < ZONE_COUNT; z++) {
+            gs->mechs[idx].armor[z]        *= 2.0f;
+            gs->mechs[idx].armor_max[z]    *= 2.0f;
+            gs->mechs[idx].internal[z]     *= 2.0f;
+            gs->mechs[idx].internal_max[z] *= 2.0f;
+        }
+    }
+}
+
+void sim_ctf_reset_mech(GameState *gs, int idx, Vec3 pos, float yaw) {
+    Mech *m = &gs->mechs[idx];
+    bool is_player = m->is_player;
+    bool is_remote = m->is_remote;
+    int team = m->team;
+    char name[24];
+    snprintf(name, sizeof(name), "%s", m->callsign);
+    ChassisId cid = m->chassis;
+    int kills = m->kills;
+    sim_ctf_spawn_mech(gs, idx, team, is_player, is_remote, name, cid, pos, yaw);
+    m->kills = kills;
+}
+
+void sim_setup_screenshot_ctf(GameState *gs) {
+    /* Stand in a street looking toward the blue flag beacon, buildings on both sides */
+    Mech *p = &gs->mechs[0];
+    p->pos = (Vec3){ -62.0f, 0.0f, -48.0f };
+    p->leg_yaw = atan2f(-110.0f - p->pos.x, -(-110.0f - p->pos.z));
+    p->torso_yaw = 0.0f;
+    p->pitch = 0.04f;
+    gs->mechs[1].pos = (Vec3){ -70.0f, 0.0f, -96.0f };
+    gs->mechs[3].pos = (Vec3){ -128.0f, 0.0f, -80.0f };
+    gs->mechs[2].pos = (Vec3){ -84.0f, 0.0f, -90.0f };
+    gs->ctf_score[0] = 1;
+    gs->ctf_score[1] = 0;
+    gs->sim_time = 3.0f;
+    gs->cam_mode = CAM_COCKPIT;
 }

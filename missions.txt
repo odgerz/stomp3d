@@ -1,0 +1,102 @@
+# STOMP3D Mission Campaign File
+# Edit or append [mission] blocks to extend the storyline!
+#
+# Lines starting with # or ; are comments. Keys are "name = value".
+# Unknown keys, bad values, and unknown chassis names are skipped safely.
+#
+# Keys:
+#   id          mission number (shown in the mission list, saved as completed)
+#   title       mission name
+#   sector      location name
+#   sky         DUSK | NIGHT | DESERT | ARCTIC | ASH   (MARTIAN | CANYON also work)
+#   objective   ELIMINATE | SURVIVE | BOSS
+#   time_limit  seconds to survive (SURVIVE only, default 120)
+#   boss        boss chassis (BOSS only; defaults to the heaviest listed enemy)
+#   credits     pilot credits earned on victory (spend them in the Hangar Shop)
+#   briefing    storyline text (briefing2, briefing3 add more lines)
+#   debrief     victory text (debrief2 adds a second line)
+#   enemy       CHASSIS, COUNT          or   WAVE, CHASSIS, COUNT   (1-8 lines)
+#
+# Chassis names: KESTREL-35, ORBITAL-50, ANVIL-75, MONOLITH-100,
+#                MANTIS-60, SIEGE-110, ONYX-35
+#
+# Copy-paste template:
+# [mission]
+# id = 1
+# title = BORDER RECON
+# sector = RED CANYON
+# sky = DUSK            # DUSK | NIGHT | DESERT | ARCTIC | ASH
+# objective = ELIMINATE # ELIMINATE | SURVIVE | BOSS
+# credits = 1500
+# briefing = Patrol sensors picked up hostile recon lances crossing Sector 4.
+# briefing2 = Sweep the basin and neutralize all contacts.
+# enemy = KESTREL-35, 1
+# enemy = ORBITAL-50, 1
+
+[mission]
+id = 1
+title = BORDER RECON
+sector = RED CANYON
+sky = DUSK
+objective = ELIMINATE
+credits = 1500
+briefing = Patrol sensors picked up hostile recon lances crossing Sector 4.
+briefing2 = Sweep the basin and neutralize all contacts.
+debrief = Sector 4 is clear. Command is pleased, pilot.
+enemy = KESTREL-35, 1
+enemy = ORBITAL-50, 1
+
+[mission]
+id = 2
+title = DUST LINE
+sector = AMBER FLATS
+sky = DESERT
+objective = ELIMINATE
+credits = 2000
+briefing = A second lance is probing the desert relay line.
+briefing2 = Break the first wave, then brace for the follow-up.
+debrief = The relay line holds.
+enemy = 1, KESTREL-35, 2
+enemy = 2, ANVIL-75, 1
+enemy = 2, ORBITAL-50, 1
+
+[mission]
+id = 3
+title = HOLD THE PASS
+sector = GLASS RIDGE
+sky = NIGHT
+objective = SURVIVE
+time_limit = 90
+credits = 2500
+briefing = Night drop at Glass Ridge. Hold the pass until the convoy clears.
+briefing2 = Survive for 90 seconds. Reinforcements will keep coming.
+debrief = Convoy is through. Extraction inbound.
+enemy = ORBITAL-50, 1
+enemy = KESTREL-35, 1
+
+[mission]
+id = 4
+title = ASHFALL
+sector = CINDER BASIN
+sky = ASH
+objective = ELIMINATE
+credits = 3000
+briefing = Ash storms hide a heavy lance moving on the refinery.
+briefing2 = Destroy every hostile before they reach the tanks.
+debrief = The refinery stands.
+enemy = MANTIS-60, 1
+enemy = ANVIL-75, 1
+enemy = MONOLITH-100, 1
+
+[mission]
+id = 5
+title = IRON MONOLITH
+sector = WHITE SHELF
+sky = ARCTIC
+objective = BOSS
+boss = SIEGE-110
+credits = 5000
+briefing = The siege chassis directing the raids has been located on the ice shelf.
+briefing2 = Cut through its escort and bring down the SIEGE-110.
+debrief = The siege chassis is down. The border is quiet again.
+enemy = KESTREL-35, 2

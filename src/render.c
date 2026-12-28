@@ -767,6 +767,96 @@ static void draw_fx(const GameState *gs) {
     glLineWidth(1.0f);
 }
 
+
+/* ---------- v1.1 Mirrored City: flat-shaded blocks + CTF flag beacons ---------- */
+
+static void draw_city_box(float x0, float y0, float z0, float x1, float y1, float z1) {
+    Vec3 a = {x0, y0, z1}, b = {x1, y0, z1}, c = {x1, y0, z0}, d = {x0, y0, z0};
+    Vec3 e = {x0, y1, z1}, f = {x1, y1, z1}, g = {x1, y1, z0}, h = {x0, y1, z0};
+    glBegin(GL_QUADS);
+    draw_quad_flat(a, b, f, e);
+    draw_quad_flat(b, c, g, f);
+    draw_quad_flat(c, d, h, g);
+    draw_quad_flat(d, a, e, h);
+    draw_quad_flat(e, f, g, h);
+    glEnd();
+}
+
+static void draw_city(const GameState *gs) {
+    if (!city_active()) return;
+    if (gs->wireframe) {
+        glDisable(GL_LIGHTING);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        glColor3f(0.10f, 0.72f, 0.28f);
+    } else {
+        glEnable(GL_LIGHTING);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    }
+    for (int i = 0; i < g_building_count; i++) {
+        const Building *b = &g_buildings[i];
+        float base = 0.0f;
+        if (b->kind == 0)      glColor3f(0.46f, 0.48f, 0.56f);
+        else if (b->kind == 1) glColor3f(0.58f, 0.52f, 0.44f);
+        else                   glColor3f(0.40f, 0.44f, 0.50f);
+        draw_city_box(b->x - b->hw, base, b->z - b->hd, b->x + b->hw, base + b->h, b->z + b->hd);
+        /* darker roof lip for a retro block silhouette */
+        if (!gs->wireframe) glColor3f(0.30f, 0.31f, 0.36f);
+        draw_city_box(b->x - b->hw - 0.6f, base + b->h, b->z - b->hd - 0.6f,
+                      b->x + b->hw + 0.6f, base + b->h + 1.2f, b->z + b->hd + 0.6f);
+    }
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+    if (gs->mode != MODE_CTF) return;
+
+    /* Flag pedestals + beacons */
+    glDisable(GL_LIGHTING);
+    for (int t = 0; t < 2; t++) {
+        const float *col = (t == 0) ? (const float[]){0.25f, 0.55f, 1.0f} : (const float[]){1.0f, 0.22f, 0.18f};
+        Vec3 bp = g_base_pos[t];
+        glEnable(GL_LIGHTING);
+        glColor3f(col[0] * 0.6f, col[1] * 0.6f, col[2] * 0.6f);
+        glPushMatrix();
+        glTranslatef(bp.x, 0.0f, bp.z);
+        draw_city_box(-6.0f, 0.0f, -6.0f, 6.0f, 1.6f, 6.0f);
+        glPopMatrix();
+        glDisable(GL_LIGHTING);
+
+        Vec3 fp = bp;
+        bool carried = (gs->ctf_flag_state[t] == FLAG_TAKEN);
+        if (gs->ctf_flag_state[t] == FLAG_DROPPED) fp = gs->ctf_flag_pos[t];
+        if (carried) {
+            int c = gs->ctf_carrier[t];
+            if (c >= 0 && c < gs->mech_count) fp = gs->mechs[c].pos;
+        }
+        float top = carried ? fp.y + 34.0f : 30.0f;
+        float pulse = 0.55f + 0.45f * sinf(gs->sim_time * (carried ? 9.0f : 3.0f));
+        /* pole */
+        glLineWidth(3.0f);
+        glColor3f(0.8f, 0.8f, 0.85f);
+        glBegin(GL_LINES);
+        glVertex3f(fp.x, fp.y, fp.z);
+        glVertex3f(fp.x, carried ? top : 14.0f, fp.z);
+        glEnd();
+        /* beacon column visible over low blocks */
+        glLineWidth(carried ? 6.0f : 4.0f);
+        glColor4f(col[0], col[1], col[2], pulse);
+        glBegin(GL_LINES);
+        glVertex3f(fp.x, carried ? fp.y + 12.0f : 2.0f, fp.z);
+        glVertex3f(fp.x, top + 40.0f, fp.z);
+        glEnd();
+        /* flag cloth */
+        float fy = carried ? fp.y + 26.0f : 13.0f;
+        glColor3f(col[0], col[1], col[2]);
+        glBegin(GL_TRIANGLES);
+        glVertex3f(fp.x, fy, fp.z);
+        glVertex3f(fp.x + 7.0f, fy - 2.0f, fp.z);
+        glVertex3f(fp.x, fy - 4.0f, fp.z);
+        glEnd();
+    }
+    glLineWidth(1.0f);
+    glEnable(GL_LIGHTING);
+}
+
 /* ---------- Main 3D Frame Render ---------- */
 
 void render_frame(GameState *gs, int win_w, int win_h) {
@@ -814,6 +904,7 @@ void render_frame(GameState *gs, int win_w, int win_h) {
     setup_lights_and_fog(bp, gs->wireframe);
     draw_terrain(gs, bp);
     draw_props(gs, bp);
+    draw_city(gs);
 
     for (int i = 0; i < gs->mech_count; i++) {
         if (i == 0 && gs->cam_mode != CAM_CHASE) continue; /* Don't draw own mech in 1st-person */

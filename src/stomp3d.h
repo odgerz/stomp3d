@@ -4,10 +4,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 
-#define STOMP3D_VERSION "1.0.1"
+#define STOMP3D_VERSION "1.1.0"
 
-#define MAX_MECHS        8
+#define MAX_MECHS        16
 #define MAX_WEAPONS      4
 #define MAX_PROJECTILES  192
 #define MAX_BEAMS        48
@@ -30,6 +31,9 @@ typedef enum {
     BIOME_MARTIAN,       /* Deep dusk crimson -> amber horizon -> dusty Martian red */
     BIOME_CANYON,        /* Ochre badlands & sandstone plateaus */
     BIOME_NIGHT,         /* Dark slate night ops + glowing tactical grid */
+    BIOME_DESERT,        /* Mission sky: DESERT */
+    BIOME_ASH,           /* Mission sky: ASH */
+    BIOME_CITY,          /* Mirrored-city CTF: flat concrete grid */
     BIOME_COUNT
 } BiomeId;
 
@@ -80,7 +84,12 @@ typedef enum {
     MODE_WAVE,
     MODE_SKIRMISH,
     MODE_LAN_DUEL,
-    MODE_DEMO
+    MODE_DEMO,
+    MODE_MISSION_SELECT,
+    MODE_BRIEFING,
+    MODE_MISSION,
+    MODE_DEBRIEF,
+    MODE_CTF
 } GameMode;
 
 typedef enum {
@@ -294,6 +303,7 @@ typedef struct {
 
     bool  dev_invuln_toggle;
     bool  dev_wave_clear;
+    bool  buy_request;     /* Mission select: buy highlighted shop item */
 
     bool  stick_connected;
     char  stick_name[64];
@@ -343,6 +353,28 @@ typedef struct {
     uint32_t   sfx_mask;
 
     /* Last rendered camera matrices for 3D->2D HUD target projection */
+    /* v1.1 Mission Mode */
+    int        mission_cursor;
+    int        mission_index;
+    int        shop_cursor;
+    int        credits;
+    uint64_t   completed_mask;
+    int        mission_wave;
+    float      mission_timer;
+    int        credits_earned;
+    bool       mission_rewarded;
+
+    /* v1.1 Mirrored-City CTF */
+    int        ctf_caps_to_win;
+    int        ctf_score[2];
+    int        ctf_flag_state[2];
+    int        ctf_carrier[2];
+    Vec3       ctf_flag_pos[2];
+    float      ctf_drop_timer[2];
+    float      ctf_respawn[MAX_MECHS];
+    int        ctf_winner;
+    int        ctf_local_team;
+
     Mat4       cam_view;
     Mat4       cam_proj;
     Vec3       cam_pos;
@@ -406,6 +438,7 @@ float sim_mech_internal_pct(const Mech *m);
 void  sim_cycle_target(GameState *gs, Mech *m);
 void  sim_setup_screenshot_cockpit(GameState *gs);
 void  sim_setup_screenshot_onyx(GameState *gs);
+void  sim_setup_screenshot_ctf(GameState *gs);
 
 /* Rendering (render.c) */
 void  render_init_gl(void);
@@ -432,6 +465,8 @@ void  net_poll(NetContext *nc, GameState *gs, InputState *local_in, float dt);
 void  net_close(NetContext *nc);
 int   net_encode_state(const GameState *gs, char *buf, size_t buf_sz);
 bool  net_decode_state(const char *line, GameState *gs);
+int   net_encode_ctf(const GameState *gs, char *buf, size_t buf_sz);
+bool  net_decode_ctf(const char *line, GameState *gs);
 int   net_encode_input(const InputState *in, char *buf, size_t buf_sz);
 bool  net_decode_input(const char *line, InputState *out);
 
@@ -439,5 +474,97 @@ bool  net_decode_input(const char *line, InputState *out);
 void  audio_init(bool muted);
 void  audio_shutdown(void);
 void  audio_play_mask(uint32_t sfx_mask);
+
+
+/* ---------- v1.1 Mission Mode (missions.c) ---------- */
+#define MAX_MISSIONS        32
+#define MAX_MISSION_ENEMIES 8
+#define MISSION_TEXT        160
+
+typedef enum { OBJ_ELIMINATE = 0, OBJ_SURVIVE, OBJ_BOSS } MissionObjective;
+
+typedef struct {
+    int       wave;
+    ChassisId chassis;
+    int       count;
+} MissionEnemy;
+
+typedef struct {
+    int              id;
+    char             title[48];
+    char             sector[48];
+    BiomeId          sky;
+    MissionObjective objective;
+    float            time_limit;
+    int              credits;
+    ChassisId        boss;
+    bool             has_boss;
+    char             briefing[3][MISSION_TEXT];
+    int              briefing_lines;
+    char             debrief[2][MISSION_TEXT];
+    int              debrief_lines;
+    MissionEnemy     enemies[MAX_MISSION_ENEMIES];
+    int              enemy_lines;
+} Mission;
+
+typedef struct {
+    Mission missions[MAX_MISSIONS];
+    int     count;
+    int     warnings;
+    bool    from_file;
+    char    source[512];
+} Campaign;
+
+extern Campaign g_campaign;
+
+int  mission_parse_text(const char *text, Campaign *out);
+void mission_load_builtin(Campaign *out);
+bool mission_load(Campaign *out, const char *explicit_path);
+int  mission_find_id(const Campaign *c, int id);
+const char *mission_objective_name(MissionObjective o);
+const char *mission_sky_name(BiomeId b);
+
+void sim_set_profile_override(const char *path);
+void sim_save_profile(const GameState *gs);
+bool sim_buy_unlock(GameState *gs, int item);
+int  sim_shop_cost(int item);
+const char *sim_shop_name(int item);
+uint32_t sim_shop_flag(int item);
+#define SHOP_ITEMS 4
+
+void mission_begin(GameState *gs, int index);
+void mission_drop(GameState *gs);
+
+/* ---------- v1.1 Mirrored-City CTF (city.c) ---------- */
+#define MAX_BUILDINGS 32
+#define FLAG_HOME    0
+#define FLAG_TAKEN   1
+#define FLAG_DROPPED 2
+#define CTF_FLAG_RETURN_TIME 15.0f
+#define CTF_RESPAWN_TIME     4.0f
+
+typedef struct {
+    float x, z;
+    float hw, hd;
+    float h;
+    int   kind;
+} Building;
+
+extern Building g_buildings[MAX_BUILDINGS];
+extern int      g_building_count;
+extern Vec3     g_base_pos[2];
+
+void  city_build_layout(void);
+bool  city_layout_symmetric(void);
+void  city_set_active(bool on);
+bool  city_active(void);
+void  city_resolve_mech(Vec3 *pos, float radius, float feet_y);
+bool  city_point_in_building(float x, float z, float margin);
+bool  city_segment_hit(Vec3 a, Vec3 b, float *t_hit);
+void  ctf_start(GameState *gs, bool lan, bool joiner);
+void  ctf_tick(GameState *gs, float dt);
+void  ctf_on_mech_destroyed(GameState *gs, int mech_id);
+bool  ctf_ai_input(GameState *gs, Mech *m, InputState *ai, float dt);
+const char *ctf_flag_state_name(int st);
 
 #endif /* STOMP3D_H */

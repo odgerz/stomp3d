@@ -416,7 +416,8 @@ void net_poll(NetContext *nc, GameState *gs, InputState *local_in, float dt) {
         while ((nl = strchr(nc->rx_buf, '\n')) != NULL) {
             *nl = '\0';
             if (nc->role == NET_JOIN) {
-                net_decode_state(nc->rx_buf, gs);
+                if (nc->rx_buf[0] == 'C') net_decode_ctf(nc->rx_buf, gs);
+                else net_decode_state(nc->rx_buf, gs);
             } else {
                 InputState tmp;
                 if (net_decode_input(nc->rx_buf, &tmp)) {
@@ -454,10 +455,15 @@ void net_poll(NetContext *nc, GameState *gs, InputState *local_in, float dt) {
     nc->tx_accum += dt;
     if (nc->peer_fd >= 0 && nc->connected && nc->tx_accum >= 0.05f) {
         nc->tx_accum = 0.0f;
-        char tx[512];
-        int len = (nc->role == NET_JOIN)
-            ? net_encode_input(local_in, tx, sizeof(tx))
-            : net_encode_state(gs, tx, sizeof(tx));
+        char tx[2048];
+        int len;
+        if (nc->role == NET_JOIN) {
+            len = net_encode_input(local_in, tx, sizeof(tx));
+        } else if (gs->mode == MODE_CTF) {
+            len = net_encode_ctf(gs, tx, sizeof(tx));
+        } else {
+            len = net_encode_state(gs, tx, sizeof(tx));
+        }
         if (len > 0 && (size_t)len < sizeof(tx)) {
             if (!send_all_nonblock(nc->peer_fd, tx, (size_t)len)) {
                 drop_peer(nc, gs, "PEER DISCONNECTED");
@@ -467,4 +473,95 @@ void net_poll(NetContext *nc, GameState *gs, InputState *local_in, float dt) {
 
     gs->net_connected = nc->connected;
     snprintf(gs->net_status, sizeof(gs->net_status), "%s", nc->status);
+}
+
+
+/* ---------- v1.1 CTF snapshot (host -> joiner), line "C ..." ---------- */
+
+static int ctf_slot_for_joiner(int host_idx) {
+    if (host_idx == 0) return 1;
+    if (host_idx == 1) return 0;
+    return host_idx;
+}
+
+int net_encode_ctf(const GameState *gs, char *buf, size_t buf_sz) {
+    size_t off = 0;
+    int n = snprintf(buf, buf_sz, "C %d %d %d %d %d", gs->mech_count,
+                     gs->ctf_score[0], gs->ctf_score[1], gs->ctf_winner, gs->ctf_caps_to_win);
+    if (n < 0 || (size_t)n >= buf_sz) return -1;
+    off = (size_t)n;
+    for (int i = 0; i < gs->mech_count && i < MAX_MECHS; i++) {
+        const Mech *m = &gs->mechs[i];
+        n = snprintf(buf + off, buf_sz - off, " %.2f %.2f %.2f %.3f %.3f %.3f %d %d %.1f",
+                     m->pos.x, m->pos.y, m->pos.z, m->leg_yaw, m->torso_yaw, m->pitch,
+                     m->alive ? 1 : 0, m->team, sim_mech_armor_pct(m) * 100.0f);
+        if (n < 0 || (size_t)n >= buf_sz - off) return -1;
+        off += (size_t)n;
+    }
+    for (int t = 0; t < 2; t++) {
+        int c = gs->ctf_carrier[t];
+        n = snprintf(buf + off, buf_sz - off, " %d %d %.2f %.2f %.1f",
+                     gs->ctf_flag_state[t], c, gs->ctf_flag_pos[t].x, gs->ctf_flag_pos[t].z,
+                     gs->ctf_drop_timer[t]);
+        if (n < 0 || (size_t)n >= buf_sz - off) return -1;
+        off += (size_t)n;
+    }
+    n = snprintf(buf + off, buf_sz - off, "\n");
+    if (n < 0 || (size_t)n >= buf_sz - off) return -1;
+    return (int)(off + (size_t)n);
+}
+
+bool net_decode_ctf(const char *line, GameState *gs) {
+    if (!line || line[0] != 'C' || gs->mode != MODE_CTF) return false;
+    const char *p = line + 1;
+    int count = 0, sb = 0, sr = 0, winner = -1, caps = 3;
+    if (sscanf(p, "%d %d %d %d %d", &count, &sb, &sr, &winner, &caps) != 5) return false;
+    if (count < 2 || count > MAX_MECHS) return false;
+    /* advance past 5 ints */
+    for (int k = 0; k < 5; k++) {
+        while (*p == ' ') p++;
+        while (*p && *p != ' ') p++;
+    }
+    bool joiner = (gs->net_role == NET_JOIN);
+    for (int i = 0; i < count; i++) {
+        float x, y, z, ly, ty, pi, arm;
+        int alive, team;
+        int used = 0;
+        if (sscanf(p, " %f %f %f %f %f %f %d %d %f%n", &x, &y, &z, &ly, &ty, &pi, &alive, &team, &arm, &used) != 9) return false;
+        if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(ly) || !isfinite(ty) || !isfinite(pi) || !isfinite(arm)) return false;
+        p += used;
+        int slot = joiner ? ctf_slot_for_joiner(i) : i;
+        if (slot < gs->mech_count) {
+            Mech *m = &gs->mechs[slot];
+            m->pos = (Vec3){ clampf(x, -ARENA_RADIUS, ARENA_RADIUS), clampf(y, -50.0f, 300.0f), clampf(z, -ARENA_RADIUS, ARENA_RADIUS) };
+            m->leg_yaw = wrap_angle(ly);
+            m->torso_yaw = clampf(ty, -PI_F, PI_F);
+            m->pitch = clampf(pi, -1.0f, 1.0f);
+            m->alive = (alive != 0);
+            if (team == 0 || team == 1) m->team = team;
+        }
+    }
+    gs->ctf_score[0] = sb < 0 ? 0 : sb;
+    gs->ctf_score[1] = sr < 0 ? 0 : sr;
+    gs->ctf_winner = (winner == 0 || winner == 1) ? winner : -1;
+    if (caps >= 1 && caps <= 99) gs->ctf_caps_to_win = caps;
+    for (int t = 0; t < 2; t++) {
+        int st, c;
+        float fx, fz, dtm;
+        int used = 0;
+        if (sscanf(p, " %d %d %f %f %f%n", &st, &c, &fx, &fz, &dtm, &used) != 5) return false;
+        if (!isfinite(fx) || !isfinite(fz) || !isfinite(dtm)) return false;
+        p += used;
+        gs->ctf_flag_state[t] = (st >= FLAG_HOME && st <= FLAG_DROPPED) ? st : FLAG_HOME;
+        if (c >= 0 && c < MAX_MECHS) gs->ctf_carrier[t] = joiner ? ctf_slot_for_joiner(c) : c;
+        else gs->ctf_carrier[t] = -1;
+        gs->ctf_flag_pos[t].x = fx;
+        gs->ctf_flag_pos[t].z = fz;
+        gs->ctf_drop_timer[t] = dtm;
+    }
+    if (gs->ctf_winner >= 0) {
+        gs->game_over = true;
+        gs->victory = (gs->ctf_winner == gs->ctf_local_team);
+    }
+    return true;
 }

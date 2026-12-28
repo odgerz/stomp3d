@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ---------- Screenshot PPM Writer (glReadPixels) ---------- */
 
@@ -84,7 +85,8 @@ static int run_self_test(void) {
         float h1 = sim_terrain_height(265.0f, 0.0f, (BiomeId)bi);
         Vec3  n0 = sim_terrain_normal(12.0f, -18.0f, (BiomeId)bi);
         check(isfinite(h0) && isfinite(h1), "terrain finite");
-        check(h1 > h0, "terrain outer rim rises");
+        if (bi == BIOME_CITY) check(h1 == 0.0f && h0 == 0.0f, "city ground is flat");
+        else check(h1 > h0, "terrain outer rim rises");
         check(n0.y > 0.5f && fabsf(vec3_len(n0) - 1.0f) < 1e-4f, "terrain normal unit upward");
     }
 
@@ -297,6 +299,509 @@ static int run_self_test(void) {
     float d1 = vec3_len(vec3_sub(gs.mechs[1].pos, gs.mechs[0].pos));
     check(d1 < d0 || traded_fire, "demo wave 2 AI closes distance & engages without stalling");
 
+
+    /* 12. v1.1 Mission file parser, fallback, credits persistence (isolated temp profile) */
+    {
+        Campaign cp;
+        const char *good =
+            "# comment\n"
+            "[mission]\n"
+            "id = 1\n"
+            "title = BORDER RECON ; trailing comment\n"
+            "sector = RED CANYON\n"
+            "sky = DUSK\n"
+            "objective = ELIMINATE\n"
+            "credits = 1500\n"
+            "briefing = Patrol sensors picked up hostile recon lances.\n"
+            "briefing2 = Sweep the basin.\n"
+            "debrief = Sector clear.\n"
+            "enemy = KESTREL-35, 1\n"
+            "enemy = ORBITAL-50, 1\n"
+            "\n"
+            "[mission]\n"
+            "id = 2\n"
+            "title = HOLD\n"
+            "sky = night\n"
+            "objective = survive\n"
+            "time_limit = 75\n"
+            "credits = 2000\n"
+            "enemy = 1, ANVIL-75, 2\n"
+            "enemy = 2, kestrel, 1\n"
+            "[mission]\n"
+            "id = 3\n"
+            "sky = ASH\n"
+            "objective = BOSS\n"
+            "boss = SIEGE-110\n"
+            "enemy = MONOLITH-100, 1\n";
+        int n = mission_parse_text(good, &cp);
+        check(n == 3 && cp.count == 3, "mission parser reads 3 missions");
+        check(cp.warnings == 0, "mission parser clean file has no warnings");
+        check(cp.missions[0].id == 1 && strcmp(cp.missions[0].title, "BORDER RECON") == 0, "mission title parsed, inline comment stripped");
+        check(strcmp(cp.missions[0].sector, "RED CANYON") == 0, "mission sector parsed");
+        check(cp.missions[0].sky == BIOME_DUSK_SNOW && cp.missions[0].credits == 1500, "mission sky + credits parsed");
+        check(cp.missions[0].briefing_lines == 2 && cp.missions[0].debrief_lines == 1, "mission briefing/debrief lines parsed");
+        check(cp.missions[0].enemy_lines == 2 && cp.missions[0].enemies[1].chassis == CHASSIS_ORBITAL, "mission enemy lines parsed");
+        check(cp.missions[1].objective == OBJ_SURVIVE && fabsf(cp.missions[1].time_limit - 75.0f) < 1e-3f, "SURVIVE + time_limit parsed");
+        check(cp.missions[1].sky == BIOME_NIGHT, "sky is case-insensitive");
+        check(cp.missions[1].enemies[0].wave == 1 && cp.missions[1].enemies[0].count == 2 && cp.missions[1].enemies[1].wave == 2, "WAVE, CHASSIS, COUNT parsed");
+        check(cp.missions[1].enemies[1].chassis == CHASSIS_KESTREL, "short chassis name accepted");
+        check(cp.missions[2].objective == OBJ_BOSS && cp.missions[2].has_boss && cp.missions[2].boss == CHASSIS_SIEGE, "BOSS chassis parsed");
+        check(cp.missions[2].sky == BIOME_ASH, "ASH sky parsed");
+        check(mission_find_id(&cp, 3) == 2 && mission_find_id(&cp, 99) == -1, "mission_find_id");
+
+        const char *bad =
+            "enemy = KESTREL-35, 1\n"          /* key outside a section */
+            "[mission]\n"
+            "id = abc\n"
+            "sky = PURPLE\n"
+            "objective = DANCE\n"
+            "credits = -5\n"
+            "time_limit = nan\n"
+            "warp = 9\n"
+            "this line has no equals\n"
+            "enemy = NOT-A-CHASSIS, 2\n"
+            "enemy = ORBITAL-50\n"
+            "enemy = ORBITAL-50, zero\n"
+            "boss = MYSTERY-1\n"
+            "enemy = ANVIL-75, 99\n"
+            "[weird]\n"
+            "title = IGNORED\n"
+            "[mission]\n"
+            "title = NO ENEMIES\n";
+        n = mission_parse_text(bad, &cp);
+        check(n == 2, "malformed file still yields its mission blocks");
+        check(cp.warnings >= 10, "malformed lines counted as warnings");
+        check(cp.missions[0].enemy_lines == 1 && cp.missions[0].enemies[0].chassis == CHASSIS_ANVIL, "unknown chassis skipped, valid enemy kept");
+        check(cp.missions[0].enemies[0].count == 8, "enemy count clamped to 8");
+        check(cp.missions[0].credits == 1000 && cp.missions[0].objective == OBJ_ELIMINATE, "bad credits/objective fall back to defaults");
+        check(cp.missions[1].enemy_lines == 1 && cp.missions[1].enemies[0].count >= 1, "mission with no enemies gets default opposition");
+        check(mission_parse_text("", &cp) == 0, "empty text yields 0 missions");
+        check(mission_parse_text(NULL, &cp) == 0, "NULL text yields 0 missions");
+
+        mission_load_builtin(&cp);
+        check(cp.count >= 5 && !cp.from_file, "built-in campaign available");
+
+        /* Missing file fallback: explicit path that does not exist */
+        char cwd_save[512];
+        bool have_cwd = getcwd(cwd_save, sizeof(cwd_save)) != NULL;
+        check(have_cwd, "getcwd for fallback test");
+        bool loaded = mission_load(&cp, "/tmp/stomp3d_no_such_missions_file.txt");
+        check(cp.count > 0, "missing mission file falls back to a usable campaign");
+        (void)loaded;
+
+        /* Shipped missions.txt parses cleanly if present */
+        if (access("missions.txt", R_OK) == 0) {
+            check(mission_load(&cp, "missions.txt") && cp.from_file && cp.count >= 1 && cp.warnings == 0,
+                  "shipped missions.txt loads with no warnings");
+        }
+
+        /* Credits award + persistence in a temp profile, never the real $HOME */
+        /* Private unique temp profile (mkstemp), never a fixed shared /tmp name. */
+        char prof[] = "/tmp/stomp3d_selftest_profile_XXXXXX";
+        int prof_fd = mkstemp(prof);
+        check(prof_fd >= 0, "mkstemp creates a private self-test profile path");
+        if (prof_fd >= 0) close(prof_fd);
+        remove(prof); /* name stays unique; file itself is created by the save */
+        sim_set_profile_override(prof);
+        mission_load_builtin(&g_campaign);
+        GameState gm;
+        sim_init(&gm, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+        gm.credits = 0;
+        gm.completed_mask = 0;
+        mission_begin(&gm, 0);
+        check(gm.mode == MODE_BRIEFING && gm.mission_index == 0, "mission_begin opens briefing");
+        mission_drop(&gm);
+        check(gm.mode == MODE_MISSION && gm.mech_count >= 2 && gm.biome == g_campaign.missions[0].sky, "drop spawns mission with its sky");
+        InputState mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.camera_set = -1;
+        for (int i = 1; i < gm.mech_count; i++) sim_apply_damage(&gm, &gm.mechs[i], &gm.mechs[0], ZONE_CT, 99999.0f);
+        sim_step(&gm, &mi, 0.016f);
+        check(gm.game_over && gm.victory, "eliminate mission completes when hostiles are down");
+        check(gm.credits == g_campaign.missions[0].credits, "victory awards mission credits");
+        check((gm.completed_mask & 1u) != 0, "victory records completed mission id");
+        int saved_credits = gm.credits;
+        GameState gl;
+        sim_init(&gl, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+        gl.credits = 0;
+        gl.completed_mask = 0;
+        sim_load_unlocks(&gl);
+        check(gl.credits == saved_credits && (gl.completed_mask & 1u) != 0, "credits + completed missions persist in profile");
+
+        /* Wave unlock save keeps credits */
+        sim_apply_wave_clear_unlocks(&gl, 2, true);
+        GameState gl2;
+        sim_init(&gl2, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+        gl2.credits = 0;
+        sim_load_unlocks(&gl2);
+        check(gl2.credits == saved_credits && (gl2.unlock_flags & UNLOCK_STEALTH), "unlock save preserves credits");
+
+        /* Shop purchase */
+        gl2.credits = sim_shop_cost(1) - 1;
+        check(!sim_buy_unlock(&gl2, 1) && !(gl2.unlock_flags & UNLOCK_MANTIS), "shop refuses purchase without enough credits");
+        gl2.credits = sim_shop_cost(1) + 100;
+        check(sim_buy_unlock(&gl2, 1) && sim_chassis_unlocked(&gl2, CHASSIS_MANTIS) && gl2.credits == 100, "shop unlocks chassis for credits");
+
+        /* --dev never writes profile */
+        remove(prof);
+        GameState gd;
+        sim_init(&gd, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+        gd.dev_mode = true;
+        gd.credits = 777;
+        sim_save_profile(&gd);
+        check(access(prof, F_OK) != 0, "dev mode never writes profile");
+        mission_begin(&gd, 0);
+        mission_drop(&gd);
+        for (int i = 1; i < gd.mech_count; i++) sim_apply_damage(&gd, &gd.mechs[i], &gd.mechs[0], ZONE_CT, 99999.0f);
+        sim_step(&gd, &mi, 0.016f);
+        check(gd.victory && access(prof, F_OK) != 0, "dev mode mission victory does not write profile");
+
+        /* Survive objective wins when timer expires */
+        mission_load_builtin(&g_campaign);
+        int si = -1;
+        for (int i = 0; i < g_campaign.count; i++) if (g_campaign.missions[i].objective == OBJ_SURVIVE) si = i;
+        if (si >= 0) {
+            GameState gsv;
+            sim_init(&gsv, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+            mission_begin(&gsv, si);
+            mission_drop(&gsv);
+            gsv.mission_timer = 0.05f;
+            sim_step(&gsv, &mi, 0.1f > 0.05f ? 0.05f : 0.05f);
+            check(gsv.game_over && gsv.victory, "SURVIVE mission wins when timer expires");
+        }
+        /* Boss objective */
+        int bi = -1;
+        for (int i = 0; i < g_campaign.count; i++) if (g_campaign.missions[i].objective == OBJ_BOSS) bi = i;
+        if (bi >= 0) {
+            GameState gb;
+            sim_init(&gb, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+            mission_begin(&gb, bi);
+            mission_drop(&gb);
+            int boss = -1;
+            for (int i = 1; i < gb.mech_count; i++) if (strcmp(gb.mechs[i].callsign, "BOSS") == 0) boss = i;
+            check(boss > 0, "BOSS mission spawns boss");
+            if (boss > 0) {
+                sim_apply_damage(&gb, &gb.mechs[boss], &gb.mechs[0], ZONE_CT, 99999.0f);
+                sim_step(&gb, &mi, 0.016f);
+                check(gb.game_over && gb.victory, "BOSS mission wins when boss is destroyed");
+            }
+        }
+        /* Debrief chaining */
+        mission_begin(&gm, 0);
+        gm.mode = MODE_DEBRIEF;
+        gm.victory = true;
+        mi.menu_confirm = true;
+        sim_step(&gm, &mi, 0.016f);
+        check(gm.mode == MODE_BRIEFING && gm.mission_index == 1, "debrief chains to next mission briefing");
+
+        /* Custom BOSS mission whose escorts would fill every mech slot. */
+        {
+            static const char *crowded =
+                "[mission]\n"
+                "id = 7\n"
+                "title = CROWDED BOSS\n"
+                "objective = BOSS\n"
+                "boss = SIEGE-110\n"
+                "credits = 1234\n"
+                "enemy = KESTREL-35, 8\n"
+                "enemy = ORBITAL-50, 8\n"
+                "enemy = ANVIL-75, 8\n";
+            Campaign saved = g_campaign;
+            int pn = mission_parse_text(crowded, &g_campaign);
+            check(pn == 1 && g_campaign.missions[0].objective == OBJ_BOSS, "crowded custom BOSS mission parses");
+            remove(prof);
+            sim_set_profile_override(prof);
+            GameState gcb;
+            sim_init(&gcb, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+            gcb.credits = 0;
+            mission_begin(&gcb, 0);
+            mission_drop(&gcb);
+            int boss_n = 0;
+            for (int i = 1; i < gcb.mech_count; i++) {
+                if (strcmp(gcb.mechs[i].callsign, "BOSS") == 0) boss_n++;
+            }
+            check(boss_n == 1, "custom BOSS mission with 24 escorts still spawns the boss");
+            check(gcb.mech_count == MAX_MECHS, "crowded BOSS mission fills remaining slots with escorts");
+            InputState bi_in;
+            memset(&bi_in, 0, sizeof(bi_in));
+            bi_in.camera_set = -1;
+            sim_step(&gcb, &bi_in, 0.016f);
+            check(!gcb.game_over && !gcb.victory, "crowded BOSS mission does not auto-win on tick 1");
+            check(gcb.credits == 0 && access(prof, F_OK) != 0, "crowded BOSS mission does not award credits on tick 1");
+            g_campaign = saved;
+        }
+
+        /* Profile save must not follow a symlink. */
+        {
+            char linkpath[128];
+            snprintf(linkpath, sizeof(linkpath), "%s.link", prof);
+            char target[128];
+            snprintf(target, sizeof(target), "%s.target", prof);
+            remove(linkpath);
+            remove(target);
+            FILE *tf = fopen(target, "w");
+            if (tf) { fputs("ORIGINAL\n", tf); fclose(tf); }
+            bool linked = symlink(target, linkpath) == 0;
+            check(linked, "symlink profile fixture created");
+            sim_set_profile_override(linkpath);
+            GameState gsx;
+            sim_init(&gsx, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+            gsx.credits = 4242;
+            sim_save_profile(&gsx);
+            char tbuf[64] = {0};
+            FILE *tr = fopen(target, "r");
+            if (tr) { size_t nrd = fread(tbuf, 1, sizeof(tbuf) - 1, tr); tbuf[nrd] = '\0'; fclose(tr); }
+            check(linked && strcmp(tbuf, "ORIGINAL\n") == 0, "profile save refuses to follow a symlink");
+            remove(linkpath);
+            remove(target);
+        }
+
+        sim_set_profile_override(NULL);
+        remove(prof);
+    }
+
+    /* 13. Mirrored-city symmetry, collision/slide, occlusion, CTF state machine */
+    {
+        city_build_layout();
+        check(g_building_count >= 12 && g_building_count <= 16, "city has 12-16 buildings");
+        check(city_layout_symmetric(), "every building has an exact mirrored twin across the origin");
+        check(g_building_count == 14, "mirrored city has 14 buildings");
+        {
+            bool any_overlap = false;
+            for (int i = 0; i < g_building_count; i++) {
+                for (int j = i + 1; j < g_building_count; j++) {
+                    const Building *ba = &g_buildings[i];
+                    const Building *bb = &g_buildings[j];
+                    float ox = ba->hw + bb->hw - fabsf(ba->x - bb->x);
+                    float oz = ba->hd + bb->hd - fabsf(ba->z - bb->z);
+                    if (ox > 0.0f && oz > 0.0f) any_overlap = true;
+                }
+            }
+            check(!any_overlap, "no two mirrored-city building footprints overlap");
+        }
+        bool overlap_base = false;
+        for (int t = 0; t < 2; t++) {
+            city_set_active(true);
+            if (city_point_in_building(g_base_pos[t].x, g_base_pos[t].z, 8.0f)) overlap_base = true;
+        }
+        check(!overlap_base, "flag bases are clear of buildings");
+
+        city_set_active(true);
+        const Building *b0 = &g_buildings[0];
+        /* Slide along +Z face: start just outside -X face, move into wall with +Z motion */
+        Vec3 pos = { b0->x - b0->hw - 3.0f, 0.0f, b0->z - 5.0f };
+        pos.x += 4.0f;   /* pushes into the wall */
+        pos.z += 3.0f;   /* slides along it */
+        city_resolve_mech(&pos, 3.0f, 0.0f);
+        check(pos.x <= b0->x - b0->hw - 3.0f + 1e-3f, "building AABB blocks movement into wall");
+        check(fabsf(pos.z - (b0->z - 2.0f)) < 1e-3f, "mech slides along wall (parallel motion kept)");
+        check(!city_point_in_building(pos.x, pos.z, 2.9f), "resolved position is outside building");
+        /* Inside -> pushed out, never stuck */
+        Vec3 inside = { b0->x, 0.0f, b0->z };
+        city_resolve_mech(&inside, 3.0f, 0.0f);
+        check(!city_point_in_building(inside.x, inside.z, 2.5f), "mech spawned inside a building is pushed out");
+        /* Above low block passes */
+        const Building *low = NULL;
+        for (int i = 0; i < g_building_count; i++) if (!low || g_buildings[i].h < low->h) low = &g_buildings[i];
+        Vec3 over = { low->x, 60.0f, low->z }; /* above every roof */
+        city_resolve_mech(&over, 3.0f, over.y);
+        check(fabsf(over.x - low->x) < 1e-4f && fabsf(over.z - low->z) < 1e-4f, "mech above a low block is not blocked");
+
+        /* Segment occlusion */
+        Vec3 seg_a = { b0->x - b0->hw - 30.0f, 5.0f, b0->z };
+        Vec3 seg_c = { b0->x + b0->hw + 30.0f, 5.0f, b0->z };
+        float th = -1.0f;
+        check(city_segment_hit(seg_a, seg_c, &th) && th > 0.0f && th < 1.0f, "segment through building is occluded");
+        Vec3 hi_a = { seg_a.x, b0->h + 10.0f, seg_a.z }, hi_c = { seg_c.x, b0->h + 10.0f, seg_c.z };
+        check(!city_segment_hit(hi_a, hi_c, NULL), "segment above building roof is clear");
+        Vec3 side_a = { b0->x - b0->hw - 30.0f, 5.0f, b0->z + b0->hd + 20.0f };
+        Vec3 side_c = { b0->x + b0->hw + 30.0f, 5.0f, b0->z + b0->hd + 20.0f };
+        check(!city_segment_hit(side_a, side_c, NULL), "segment beside building is clear");
+
+        /* Beam occlusion in combat: fire beam from behind a building toward a target */
+        GameState gc;
+        sim_init(&gc, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+        gc.net_role = NET_NONE;
+        sim_start_mode(&gc, MODE_CTF);
+        check(gc.mode == MODE_CTF && gc.mech_count == 4 && city_active(), "CTF starts with 4 mechs in the city");
+        check(gc.mechs[0].team == 0 && gc.mechs[1].team == 1 && gc.mechs[2].team == 0 && gc.mechs[3].team == 1, "CTF teams 2v2");
+        {
+            /* Place shooter and target on opposite sides of building 0 along X, aim straight */
+            Mech *sh = &gc.mechs[0];
+            Mech *tg = &gc.mechs[1];
+            sh->pos = (Vec3){ b0->x - b0->hw - 25.0f, 0.0f, b0->z };
+            tg->pos = (Vec3){ b0->x + b0->hw + 25.0f, 0.0f, b0->z };
+            sh->leg_yaw = PI_F * 0.5f; /* forward = +X */
+            sh->torso_yaw = 0.0f;
+            sh->pitch = 0.0f;
+            float before = sim_mech_armor_pct(tg) + sim_mech_internal_pct(tg);
+            int beam_slot = -1;
+            for (int w = 0; w < MAX_WEAPONS; w++) if (WEAPON_SPECS[sh->weapons[w].type].is_beam) beam_slot = w;
+            if (beam_slot >= 0) {
+                sim_fire_weapon(&gc, sh, beam_slot);
+                float after = sim_mech_armor_pct(tg) + sim_mech_internal_pct(tg);
+                check(fabsf(after - before) < 1e-5f, "beam blocked by building does no damage");
+                bool clipped = false;
+                for (int i = 0; i < MAX_BEAMS; i++) {
+                    if (gc.beams[i].active && gc.beams[i].end.x < b0->x) clipped = true;
+                }
+                check(clipped, "beam visual stops at building face");
+            }
+            /* Clear line: move both into open plaza line along z where no building? use high altitude not possible for beams.
+               Instead shoot in open space far from buildings: check a known clear segment damages. */
+            sh->pos = (Vec3){ 0.0f, 0.0f, -20.0f };
+            tg->pos = (Vec3){ 0.0f, 0.0f, -60.0f };
+            sh->leg_yaw = PI_F; /* forward -Z? yaw PI => forward (sin pi, -cos pi) = (0, +1) = +Z. Need -Z: yaw 0 */
+            sh->leg_yaw = 0.0f;
+            Vec3 eye = { 0.0f, 6.0f, -20.0f }, aim = { 0.0f, 4.0f, -60.0f };
+            bool clear = !city_segment_hit(eye, aim, NULL);
+            before = sim_mech_armor_pct(tg) + sim_mech_internal_pct(tg);
+            if (beam_slot >= 0 && clear) {
+                sh->weapons[beam_slot].cooldown = 0.0f;
+                sim_fire_weapon(&gc, sh, beam_slot);
+                float after = sim_mech_armor_pct(tg) + sim_mech_internal_pct(tg);
+                check(after < before, "beam with clear line of sight damages target");
+            } else {
+                check(clear, "center lane segment expected clear");
+            }
+
+            /* Projectile occlusion */
+            memset(gc.projs, 0, sizeof(gc.projs));
+            sh->pos = (Vec3){ b0->x - b0->hw - 25.0f, 0.0f, b0->z };
+            tg->pos = (Vec3){ b0->x + b0->hw + 25.0f, 0.0f, b0->z };
+            gc.projs[0].active = true;
+            gc.projs[0].owner_id = 0;
+            gc.projs[0].team = 0;
+            gc.projs[0].type = WPN_AUTOCAN;
+            gc.projs[0].pos = (Vec3){ b0->x - b0->hw - 6.0f, 5.0f, b0->z };
+            gc.projs[0].prev_pos = gc.projs[0].pos;
+            gc.projs[0].vel = (Vec3){ 400.0f, 0.0f, 0.0f };
+            gc.projs[0].life = 3.0f;
+            gc.projs[0].damage = 10.0f;
+            gc.projs[0].target_id = -1;
+            before = sim_mech_armor_pct(tg) + sim_mech_internal_pct(tg);
+            InputState zi;
+            memset(&zi, 0, sizeof(zi));
+            zi.camera_set = -1;
+            /* freeze mechs by making them not matter; step once with big dt? dt clamp 0.1 -> 40m travel */
+            sim_step(&gc, &zi, 0.1f);
+            check(!gc.projs[0].active, "projectile stopped by building");
+            float after = sim_mech_armor_pct(tg) + sim_mech_internal_pct(tg);
+            check(fabsf(after - before) < 1e-4f, "projectile blocked by building does no damage");
+        }
+
+        /* CTF state machine */
+        GameState gt;
+        sim_init(&gt, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+        gt.ctf_caps_to_win = 2;
+        sim_start_mode(&gt, MODE_CTF);
+        check(gt.ctf_flag_state[0] == FLAG_HOME && gt.ctf_flag_state[1] == FLAG_HOME, "CTF flags start HOME");
+        /* freeze AI by marking them remote without input? They are AI. Move them far away. */
+        for (int i = 1; i < 4; i++) gt.mechs[i].pos = (Vec3){ 200.0f - (float)i * 20.0f, 0.0f, -200.0f };
+        gt.mechs[2].pos = (Vec3){ -220.0f, 0.0f, 200.0f };
+
+        /* pickup enemy flag */
+        gt.mechs[0].pos = g_base_pos[1];
+        ctf_tick(&gt, 0.016f);
+        check(gt.ctf_flag_state[1] == FLAG_TAKEN && gt.ctf_carrier[1] == 0, "walking over enemy flag picks it up");
+
+        /* capture requires own flag home */
+        gt.ctf_flag_state[0] = FLAG_DROPPED;
+        gt.ctf_flag_pos[0] = (Vec3){ 0.0f, 0.0f, 0.0f };
+        gt.ctf_drop_timer[0] = 15.0f;
+        gt.mechs[0].pos = g_base_pos[0];
+        /* own dropped flag is at center, so standing on base doesn't return it */
+        ctf_tick(&gt, 0.016f);
+        check(gt.ctf_score[0] == 0 && gt.ctf_flag_state[1] == FLAG_TAKEN, "no capture while own flag is away");
+
+        gt.ctf_flag_state[0] = FLAG_HOME;
+        gt.ctf_flag_pos[0] = g_base_pos[0];
+        ctf_tick(&gt, 0.016f);
+        check(gt.ctf_score[0] == 1 && gt.ctf_flag_state[1] == FLAG_HOME, "capture scores when own flag is home");
+
+        /* carrier destroyed -> drop */
+        gt.mechs[0].pos = g_base_pos[1];
+        ctf_tick(&gt, 0.016f);
+        check(gt.ctf_carrier[1] == 0, "enemy flag picked up again");
+        gt.mechs[0].pos = (Vec3){ 30.0f, 0.0f, 10.0f };
+        sim_apply_damage(&gt, &gt.mechs[0], &gt.mechs[1], ZONE_CT, 99999.0f);
+        check(!gt.mechs[0].alive && gt.ctf_flag_state[1] == FLAG_DROPPED, "destroying carrier drops the flag");
+        check(!gt.game_over, "CTF does not end when player mech is destroyed");
+        check(fabsf(gt.ctf_flag_pos[1].x - 30.0f) < 1e-3f, "dropped flag lies where carrier fell");
+
+        /* auto return after 15 s */
+        gt.ctf_drop_timer[1] = 0.01f;
+        ctf_tick(&gt, 0.02f);
+        check(gt.ctf_flag_state[1] == FLAG_HOME, "dropped flag auto-returns after timer");
+
+        /* respawn */
+        for (int k = 0; k < 60; k++) ctf_tick(&gt, 0.1f);
+        check(gt.mechs[0].alive, "destroyed mech respawns at base");
+        check(vec3_len(vec3_sub((Vec3){gt.mechs[0].pos.x, 0, gt.mechs[0].pos.z}, g_base_pos[0])) < 40.0f, "respawn is at own base");
+
+        /* touch own dropped flag returns it; touch enemy dropped flag picks it up */
+        gt.ctf_flag_state[0] = FLAG_DROPPED;
+        gt.ctf_flag_pos[0] = (Vec3){ 40.0f, 0.0f, 40.0f };
+        gt.ctf_drop_timer[0] = 15.0f;
+        gt.mechs[0].pos = (Vec3){ 41.0f, 0.0f, 40.0f };
+        ctf_tick(&gt, 0.016f);
+        check(gt.ctf_flag_state[0] == FLAG_HOME, "touching own dropped flag returns it");
+
+        gt.ctf_flag_state[1] = FLAG_DROPPED;
+        gt.ctf_flag_pos[1] = (Vec3){ 50.0f, 0.0f, 20.0f };
+        gt.ctf_drop_timer[1] = 15.0f;
+        gt.mechs[0].pos = (Vec3){ 50.0f, 0.0f, 21.0f };
+        ctf_tick(&gt, 0.016f);
+        check(gt.ctf_flag_state[1] == FLAG_TAKEN && gt.ctf_carrier[1] == 0, "touching enemy dropped flag picks it up");
+
+        /* second capture wins (caps = 2) */
+        gt.mechs[0].pos = g_base_pos[0];
+        ctf_tick(&gt, 0.016f);
+        check(gt.ctf_score[0] == 2 && gt.ctf_winner == 0 && gt.game_over && gt.victory, "reaching --ctf-caps captures wins the match");
+
+        /* LAN snapshot round trip with joiner slot swap */
+        GameState gh;
+        sim_init(&gh, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+        sim_start_mode(&gh, MODE_CTF);
+        gh.ctf_flag_state[1] = FLAG_TAKEN;
+        gh.ctf_carrier[1] = 0;
+        gh.ctf_score[0] = 2;
+        char cbuf[2048];
+        int cl = net_encode_ctf(&gh, cbuf, sizeof(cbuf));
+        GameState gj;
+        sim_init(&gj, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+        gj.net_role = NET_JOIN;
+        sim_start_mode(&gj, MODE_CTF);
+        check(gj.mechs[0].team == 1 && gj.mechs[0].is_player && gj.mechs[1].team == 0, "joiner pilots red team from mech slot 0");
+        check(cl > 0 && net_decode_ctf(cbuf, &gj), "CTF snapshot encodes and decodes");
+        check(gj.ctf_score[0] == 2 && gj.ctf_carrier[1] == 1, "CTF snapshot preserves score and remaps carrier to joiner slot");
+        check(fabsf(gj.mechs[0].pos.x - gh.mechs[1].pos.x) < 0.05f && fabsf(gj.mechs[0].pos.z - gh.mechs[1].pos.z) < 0.05f,
+              "joiner local mech follows host red player");
+        check(!net_decode_ctf("C 4 0 0 -1 3 nan", &gj), "CTF snapshot rejects truncated/NaN");
+
+        /* AI navigation: blue AI should move toward red flag over time without getting stuck forever */
+        GameState ga;
+        sim_init(&ga, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
+        sim_start_mode(&ga, MODE_CTF);
+        InputState ai_in;
+        memset(&ai_in, 0, sizeof(ai_in));
+        ai_in.camera_set = -1;
+        float start_d = vec3_len(vec3_sub(ga.mechs[2].pos, g_base_pos[1]));
+        bool inside_any = false;
+        for (int k = 0; k < 1500; k++) {
+            sim_step(&ga, &ai_in, 0.02f);
+            for (int i = 0; i < ga.mech_count; i++) {
+                if (ga.mechs[i].alive && city_point_in_building(ga.mechs[i].pos.x, ga.mechs[i].pos.z, 0.5f)) inside_any = true;
+            }
+            if (ga.ctf_flag_state[1] != FLAG_HOME || ga.ctf_flag_state[0] != FLAG_HOME) break;
+        }
+        float end_d = vec3_len(vec3_sub(ga.mechs[2].pos, g_base_pos[1]));
+        check(!inside_any, "CTF mechs never end up inside buildings");
+        check(end_d < start_d - 20.0f || ga.ctf_flag_state[1] != FLAG_HOME || ga.ctf_flag_state[0] != FLAG_HOME,
+              "CTF AI navigates the city toward the enemy flag");
+        city_set_active(false);
+    }
+
     printf("stomp3d --self-test: %d/%d passed (%d failed)\n", g_pass, g_pass + g_fail, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
@@ -309,7 +814,11 @@ static void print_help(void) {
         "  --version                       Print version\n"
         "  --self-test                     Run headless C unit tests\n"
         "  --demo                          Boot straight into Demo mode (ungrabbed mouse)\n"
-        "  --mode <title|duel|wave|skirmish|demo>\n"
+        "  --mode <title|duel|wave|skirmish|mission|ctf|demo>\n"
+        "  --missions <path>               Mission campaign file (default ./missions.txt)\n"
+        "  --mission <id>                  Start Mission Mode at mission id (briefing)\n"
+        "  --ctf                           Mirrored-city Capture the Flag (1P vs AI, or LAN)\n"
+        "  --ctf-caps <n>                  CTF captures needed to win (default 3)\n"
         "  --biome <snow|martian|canyon|night>\n"
         "  --chassis <kestrel|orbital|anvil|monolith|mantis|siege|onyx>\n"
         "  --cam <cockpit|hud|chase>       Initial camera mode\n"
@@ -320,7 +829,7 @@ static void print_help(void) {
         "  --host [addr:]port              Host 1v1 LAN TCP duel\n"
         "  --join host:port                Join 1v1 LAN TCP duel\n"
         "  --2p-bridge <unix_path|host:port>  2P plain-text (I/S) bot bridge\n"
-        "  --screenshot <file.ppm> --screenshot-scene <title|cockpit|chase|onyx> --screenshot-frames <N>\n"
+        "  --screenshot <file.ppm> --screenshot-scene <title|cockpit|chase|onyx|mission|ctf> --screenshot-frames <N>\n"
         "In-game keys: WASD:Move  Mouse/QE:Torso  1-4/LMB:Fire  Space:Alpha  Shift:Jets  V/F1-F3:Cam  F4:Wire  F8:MOUSE\n",
         STOMP3D_VERSION
     );
@@ -345,6 +854,11 @@ int main(int argc, char **argv) {
     const char *shot_path   = NULL;
     const char *shot_scene  = "cockpit";
     int         shot_frames = 3;
+    const char *missions_path = NULL;
+    int         mission_id = 0;
+    bool        want_ctf = false;
+    int         ctf_caps = 3;
+    bool        want_mission_select = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -382,6 +896,8 @@ int main(int argc, char **argv) {
             else if (strcmp(m, "wave") == 0)     start_mode = MODE_WAVE;
             else if (strcmp(m, "skirmish") == 0) start_mode = MODE_SKIRMISH;
             else if (strcmp(m, "demo") == 0)     start_mode = MODE_DEMO;
+            else if (strcmp(m, "mission") == 0 || strcmp(m, "missions") == 0) want_mission_select = true;
+            else if (strcmp(m, "ctf") == 0)      want_ctf = true;
             else { fprintf(stderr, "Unknown --mode: %s\n", m); return 2; }
         } else if (strcmp(argv[i], "--biome") == 0 && i + 1 < argc) {
             const char *b = argv[++i];
@@ -413,12 +929,29 @@ int main(int argc, char **argv) {
             join_spec = argv[++i];
         } else if (strcmp(argv[i], "--2p-bridge") == 0 && i + 1 < argc) {
             bridge_spec = argv[++i];
+        } else if (strcmp(argv[i], "--missions") == 0 && i + 1 < argc) {
+            missions_path = argv[++i];
+        } else if (strcmp(argv[i], "--mission") == 0 && i + 1 < argc) {
+            if (!parse_positive_int(argv[++i], &mission_id)) {
+                fprintf(stderr, "Error: --mission must be a positive mission id\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--ctf") == 0) {
+            want_ctf = true;
+        } else if (strcmp(argv[i], "--ctf-caps") == 0 && i + 1 < argc) {
+            if (!parse_positive_int(argv[++i], &ctf_caps) || ctf_caps > 99) {
+                fprintf(stderr, "Error: --ctf-caps must be 1..99\n");
+                return 2;
+            }
         } else if (strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
             shot_path = argv[++i];
         } else if (strcmp(argv[i], "--screenshot-scene") == 0 && i + 1 < argc) {
             shot_scene = argv[++i];
         } else if (strcmp(argv[i], "--screenshot-frames") == 0 && i + 1 < argc) {
-            shot_frames = atoi(argv[++i]);
+            if (!parse_positive_int(argv[++i], &shot_frames)) {
+                fprintf(stderr, "Error: --screenshot-frames must be a positive integer (1..16384)\n");
+                return 2;
+            }
         } else {
             fprintf(stderr, "Unknown or incomplete argument: %s\n", argv[i]);
             return 2;
@@ -456,6 +989,10 @@ int main(int argc, char **argv) {
         }
         start_mode = MODE_LAN_DUEL;
     }
+
+    mission_load(&g_campaign, missions_path);
+    if (want_ctf) start_mode = MODE_CTF;
+    if (want_mission_select) start_mode = MODE_MISSION_SELECT;
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) != 0) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
@@ -511,14 +1048,31 @@ int main(int argc, char **argv) {
     gs.wireframe = wireframe;
     gs.cam_mode  = start_cam;
     gs.net_role  = nc.role;
+    gs.ctf_caps_to_win = ctf_caps;
     if (start_mode != MODE_TITLE) {
         sim_start_mode(&gs, start_mode);
+    }
+    if (mission_id > 0 && !shot_path) {
+        int mi = mission_find_id(&g_campaign, mission_id);
+        if (mi < 0) {
+            fprintf(stderr, "Error: mission id %d not found in campaign (%d missions)\n", mission_id, g_campaign.count);
+            net_close(&nc);
+            return 2;
+        } else {
+            mission_begin(&gs, mi);
+        }
     }
 
     if (shot_path) {
         if (strcmp(shot_scene, "title") == 0) {
             sim_init(&gs, MODE_TITLE, BIOME_DUSK_SNOW, CHASSIS_ANVIL);
             gs.sim_time = 0.8f;
+        } else if (strcmp(shot_scene, "mission") == 0) {
+            mission_begin(&gs, 0);
+        } else if (strcmp(shot_scene, "ctf") == 0) {
+            gs.ctf_caps_to_win = ctf_caps;
+            sim_start_mode(&gs, MODE_CTF);
+            sim_setup_screenshot_ctf(&gs);
         } else if (strcmp(shot_scene, "onyx") == 0) {
             sim_setup_screenshot_onyx(&gs);
         } else if (strcmp(shot_scene, "chase") == 0) {
@@ -538,9 +1092,10 @@ int main(int argc, char **argv) {
         for (int f = 0; f < shot_frames; f++) {
             int cw, ch;
             SDL_GetWindowSize(win, &cw, &ch);
-            if (gs.mode == MODE_TITLE) {
+            if (gs.mode == MODE_TITLE || gs.mode == MODE_MISSION_SELECT || gs.mode == MODE_BRIEFING || gs.mode == MODE_DEBRIEF) {
                 render_title_turntable(&gs, cw, ch);
-                hud_draw_title(&gs, &dummy, cw, ch);
+                if (gs.mode == MODE_TITLE) hud_draw_title(&gs, &dummy, cw, ch);
+                else hud_draw_cockpit(&gs, &dummy, cw, ch);
             } else {
                 render_frame(&gs, cw, ch);
                 hud_draw_cockpit(&gs, &dummy, cw, ch);
@@ -574,7 +1129,9 @@ int main(int argc, char **argv) {
         prev_ticks = now;
         if (dt > 0.05f) dt = 0.05f;
 
-        bool in_combat = (gs.mode != MODE_TITLE && !gs.paused && !gs.game_over);
+        bool menu_screen = (gs.mode == MODE_TITLE || gs.mode == MODE_MISSION_SELECT ||
+                            gs.mode == MODE_BRIEFING || gs.mode == MODE_DEBRIEF);
+        bool in_combat = (!menu_screen && !gs.paused && !gs.game_over);
         bool want_grab = (in_combat && gs.mode != MODE_DEMO && mouse_grab_user && window_focused);
         if (want_grab != mouse_captured) {
             SDL_SetRelativeMouseMode(want_grab ? SDL_TRUE : SDL_FALSE);
@@ -599,6 +1156,10 @@ int main(int argc, char **argv) {
         if (in.menu_back) {
             if (gs.mode == MODE_TITLE) {
                 running = false;
+            } else if (gs.mode == MODE_MISSION_SELECT || gs.mode == MODE_BRIEFING || gs.mode == MODE_DEBRIEF) {
+                /* handled by the menu screen itself in sim_step */
+            } else if (gs.mode == MODE_MISSION && gs.game_over) {
+                gs.mode = MODE_DEBRIEF;
             } else if (gs.paused || gs.game_over) {
                 sim_start_mode(&gs, MODE_TITLE);
             } else {
@@ -621,9 +1182,10 @@ int main(int argc, char **argv) {
 
         int cw, ch;
         SDL_GetWindowSize(win, &cw, &ch);
-        if (gs.mode == MODE_TITLE) {
+        if (menu_screen) {
             render_title_turntable(&gs, cw, ch);
-            hud_draw_title(&gs, &in, cw, ch);
+            if (gs.mode == MODE_TITLE) hud_draw_title(&gs, &in, cw, ch);
+            else hud_draw_cockpit(&gs, &in, cw, ch);
         } else {
             render_frame(&gs, cw, ch);
             hud_draw_cockpit(&gs, &in, cw, ch);

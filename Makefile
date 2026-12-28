@@ -1,8 +1,8 @@
 CC = gcc
-CFLAGS = -std=c11 -O2 -Wall -Wextra -D_POSIX_C_SOURCE=200809L
+CFLAGS = -std=c11 -O2 -Wall -Wextra -Wpedantic -D_POSIX_C_SOURCE=200809L
 LDFLAGS = -lSDL2 -lGL -lm
 
-SRCS = src/main.c src/sim.c src/render.c src/hud.c src/input.c src/net.c src/audio.c
+SRCS = src/missions.c src/city.c src/main.c src/sim.c src/render.c src/hud.c src/input.c src/net.c src/audio.c
 OBJS = $(SRCS:.c=.o)
 TARGET = stomp3d
 
